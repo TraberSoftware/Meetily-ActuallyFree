@@ -289,6 +289,15 @@ Standalone (don't use build.yml):
 
 ---
 
+## Build toolchain
+
+The reusable and standalone build workflows use Node 24, pnpm 11.9.0, and
+`pnpm install --frozen-lockfile`. The committed pnpm lockfile must be enforced:
+pnpm 8 can ignore its format and resolve incompatible Tauri packages. Rust is
+pinned to 1.99.1 as a compatibility measure for the locked `ort-sys` and
+`tauri-build` versions; newer Cargo layouts require coordinated `ort`,
+`tauri-build`, and native staging updates.
+
 ## Comparison Matrix
 
 | Workflow | Platforms | Default Signing | Speed | Retention | Use Case |

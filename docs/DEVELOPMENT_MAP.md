@@ -413,7 +413,9 @@ through `workflow_dispatch` or `workflow_call`. Target-aware paths and per-forma
 bundles or upload files are missing. These artifacts are not universal Windows
 release assets or promotable macOS candidates; publication remains
 platform-specific, and static YAML validation does not replace native package
-builds.
+builds. The workflows enforce the committed pnpm lockfile with pnpm 11.9.0 and
+Node 24, and pin Rust 1.99.1 for the locked `ort-sys`/`tauri-build` compatibility;
+dependency manifests are unchanged.
 
 For CPAL microphone/loopback format negotiation and the Windows setup backend
 handoff, including focused test commands and qualification limits, see
