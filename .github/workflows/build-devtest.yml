@@ -92,6 +92,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
+          components: rustfmt
           targets: ${{ matrix.target }}
 
       - name: Rust cache
@@ -149,6 +150,11 @@ jobs:
         run: |
           cd frontend
           pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        if: contains(matrix.platform, 'windows')
+        working-directory: frontend
+        run: pnpm run build
 
       # macOS signing setup
       - name: Import Apple Developer Certificate
@@ -355,7 +361,7 @@ jobs:
           fi
 
           # Build llama-helper from workspace root
-          cargo build --release -p llama-helper $LLAMA_FEATURES
+          cargo build --release -p llama-helper $LLAMA_FEATURES --target ${{ matrix.target }}
 
           # Determine binary extension
           EXT=""
@@ -365,7 +371,7 @@ jobs:
 
           # Copy binary to binaries directory
           mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper${EXT} frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}
+          cp target/${{ matrix.target }}/release/llama-helper${EXT} frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}
 
           echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${{ matrix.target }}${EXT}"
           ls -la frontend/src-tauri/binaries/
