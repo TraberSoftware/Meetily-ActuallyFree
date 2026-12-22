@@ -121,10 +121,12 @@ The candidate workflow is the required native compile and package gate.
 
 ## Candidate Build
 
-The build workflow is candidate-only and cannot publish. Capture its returned
-run URL and derive the run ID used for promotion. Define this resolver once in
-the PowerShell session used for the release; it polls only runs created at the
-dispatch time and rejects an ambiguous or mismatched run:
+The build workflow is candidate-only and cannot publish. Artifacts from the
+generic `release-artifacts.yml` workflow are not eligible for promotion; only a
+successful `build-macos.yml` candidate can be passed to `publish-macos.yml`.
+Capture its returned run URL and derive the run ID used for promotion. Define
+this resolver once in the PowerShell session used for the release; it polls only
+runs created at the dispatch time and rejects an ambiguous or mismatched run:
 
 ```powershell
 function Resolve-DispatchedRun {

@@ -695,6 +695,11 @@ The updater plugin expects an NSIS-compatible executable and verifies the exact
 download against the adjacent signature. Embedding the NSIS engine in the
 bootstrapper does not transfer that signature to the outer executable.
 
+The generic `build.yml` matrix invoked by `release-artifacts.yml` produces
+candidate artifacts only. Its ordinary Windows MSI/NSIS files are not the
+universal setup/updater pair above and must not be used with `latest.json` or
+the Windows release verifier.
+
 ### Manual setup path
 
 ```text
@@ -1025,9 +1030,14 @@ Windows and macOS do not share a production-release workflow:
 - `UpdateCheckProvider`, tray actions, onboarding update consent, and About must
   not invoke Tauri's updater on macOS. About links to the GitHub releases page
   instead.
-- `.github/workflows/build-macos.yml` is the only production Apple Silicon build
-  workflow. It never publishes. The removed generic `release.yml` must not be
-  recreated because it bypassed the platform-specific release invariants.
+- `.github/workflows/build-macos.yml` is the only production Apple Silicon
+  candidate build workflow. It never publishes. The removed generic `release.yml`
+  must not be recreated because it bypassed the platform-specific release
+  invariants.
+- `.github/workflows/release-artifacts.yml` is a separate non-publishing entry
+  point for generic `build.yml` candidate artifacts. It never creates or modifies
+  GitHub releases; its artifacts are not universal Windows release assets or
+  promotable macOS candidates.
 - `build-macos.yml` compiles macOS-only Rust, executes both sidecars, validates
   architecture/metadata/resources, installs the app, launches it twice, and
   uploads the DMG, checksum, and build-identity metadata as one candidate.

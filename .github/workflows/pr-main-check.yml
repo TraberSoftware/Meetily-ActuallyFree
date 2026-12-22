@@ -62,4 +62,4 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "1. Run **Build and Test - DevTest** for unsigned builds" >> $GITHUB_STEP_SUMMARY
           echo "2. Run **Build and Test** for signed builds on all platforms" >> $GITHUB_STEP_SUMMARY
-          echo "3. Run **Release** to create a production release" >> $GITHUB_STEP_SUMMARY
+          echo "3. Run **Release Artifacts** for candidate installers; use platform-specific release workflows for publication" >> $GITHUB_STEP_SUMMARY

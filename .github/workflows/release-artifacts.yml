@@ -1,0 +1,61 @@
+name: "Release Artifacts"
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact-kind:
+        description: "Candidate artifact set to build"
+        required: true
+        type: choice
+        options:
+          - candidate
+          - release-candidate
+        default: candidate
+      sign-binaries:
+        description: "Sign binaries when the required platform secrets are configured"
+        required: false
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      artifact-kind:
+        required: false
+        type: string
+        default: candidate
+      sign-binaries:
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-15
+            target: aarch64-apple-darwin
+            build-args: "--bundles dmg"
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            build-args: "--bundles msi,nsis"
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            build-args: "--bundles deb"
+          - platform: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            build-args: "--bundles appimage,rpm"
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: ${{ matrix.platform }}
+      target: ${{ matrix.target }}
+      build-args: ${{ matrix.build-args }}
+      release-id: ""
+      asset-prefix: meetily-${{ inputs.artifact-kind }}
+      upload-artifacts: true
+      sign-binaries: ${{ inputs.sign-binaries }}
+      repository: ${{ github.repository }}
+      ref: ${{ github.ref }}
+    secrets: inherit

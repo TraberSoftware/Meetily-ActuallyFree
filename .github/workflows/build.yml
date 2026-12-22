@@ -535,9 +535,9 @@ jobs:
         run: |
           $profile = "${{ steps.build-profile.outputs.profile }}"
           $profileFlag = if ($profile -eq "release") { "--release" } else { $null }
-          cargo build $profileFlag -p meetily --bin meetily --no-default-features --features vulkan,custom-protocol
+          cargo build $profileFlag --target ${{ inputs.target }} -p meetily --bin meetily --no-default-features --features vulkan,custom-protocol
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "frontend/scripts/build-nsis-progress-plugin.ps1" -ProgressMainBinary "target/$profile/meetily.exe"
+          & "frontend/scripts/build-nsis-progress-plugin.ps1" -ProgressMainBinary "target/${{ inputs.target }}/$profile/meetily.exe"
 
       - name: Build llama-helper sidecar (macOS/Linux)
         if: "!contains(inputs.platform, 'windows')"
@@ -554,18 +554,18 @@ jobs:
             echo "Using CPU-only mode for Linux"
           fi
 
-          # Build llama-helper from workspace root
-          cargo build --release -p llama-helper $LLAMA_FEATURES
-
           # Determine target triple and binary extension
           TARGET="${{ inputs.target }}"
           if [[ -z "$TARGET" ]]; then
             TARGET=$(rustc -vV | grep "host:" | awk '{print $2}')
           fi
 
+          # Build llama-helper from workspace root
+          cargo build --release -p llama-helper $LLAMA_FEATURES --target "$TARGET"
+
           # Copy binary to binaries directory
           mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-${TARGET}
+          cp target/$TARGET/release/llama-helper frontend/src-tauri/binaries/llama-helper-${TARGET}
 
           echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${TARGET}"
           ls -la frontend/src-tauri/binaries/
@@ -601,7 +601,18 @@ jobs:
           tagName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseId: ${{ inputs.release-id }}
-          args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }}
+          args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }} --target ${{ inputs.target }}
+
+      - name: Verify macOS DMG package
+        if: contains(inputs.platform, 'macos') && contains(inputs.build-args, 'dmg')
+        shell: bash
+        run: |
+          DMG_PATH=$(find target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/dmg -name "*.dmg" 2>/dev/null | head -1 || true)
+          if [ -z "$DMG_PATH" ]; then
+            echo "No DMG package found to verify"
+            exit 1
+          fi
+          echo "DMG package found: $DMG_PATH"
 
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')
@@ -613,6 +624,7 @@ jobs:
             target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/macos/*.app
             target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/macos/*.app.tar.gz
             target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/macos/*.app.tar.gz.sig
+          if-no-files-found: error
           retention-days: 30
 
       - name: Install FUSE for AppImage processing
@@ -622,10 +634,10 @@ jobs:
           sudo apt-get install -y fuse libfuse2
 
       - name: Remove libwayland-client.so from AppImage
-        if: contains(inputs.platform, 'ubuntu')
+        if: contains(inputs.platform, 'ubuntu') && contains(inputs.build-args, 'appimage')
         run: |
           # Find the AppImage file
-          APPIMAGE_PATH=$(find target/${{ steps.build-profile.outputs.profile }}/bundle/appimage -name "*.AppImage" | head -1)
+          APPIMAGE_PATH=$(find target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/appimage -name "*.AppImage" 2>/dev/null | head -1 || true)
 
           if [ -n "$APPIMAGE_PATH" ]; then
             echo "Processing AppImage: $APPIMAGE_PATH"
@@ -666,16 +678,81 @@ jobs:
             echo "No AppImage found to process"
           fi
 
+      - name: Verify DEB package
+        if: contains(inputs.platform, 'ubuntu') && contains(inputs.build-args, 'deb')
+        run: |
+          DEB_PATH=$(find target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/deb -name "*.deb" 2>/dev/null | head -1 || true)
+          if [ -n "$DEB_PATH" ]; then
+            echo "Verifying DEB package: $DEB_PATH"
+            dpkg-deb --info "$DEB_PATH"
+            dpkg-deb --contents "$DEB_PATH" | sed -n '1,20p'
+            echo "DEB package is valid"
+          else
+            echo "No DEB package found to verify"
+            exit 1
+          fi
+
+      - name: Verify RPM package
+        if: contains(inputs.platform, 'ubuntu') && contains(inputs.build-args, 'rpm')
+        run: |
+          RPM_PATH=$(find target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/rpm -name "*.rpm" 2>/dev/null | head -1 || true)
+          if [ -n "$RPM_PATH" ]; then
+            echo "Verifying RPM package: $RPM_PATH"
+            sudo apt-get install -y rpm
+            rpm -qip "$RPM_PATH"
+            echo "RPM package is valid"
+          else
+            echo "No RPM package found to verify"
+            exit 1
+          fi
+
+      - name: Verify AppImage
+        if: contains(inputs.platform, 'ubuntu') && contains(inputs.build-args, 'appimage')
+        run: |
+          APPIMAGE_PATH=$(find target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/appimage -name "*.AppImage" 2>/dev/null | head -1 || true)
+          if [ -n "$APPIMAGE_PATH" ]; then
+            echo "Verifying AppImage: $APPIMAGE_PATH"
+            chmod +x "$APPIMAGE_PATH"
+            "$APPIMAGE_PATH" --appimage-help
+            echo "AppImage is valid"
+          else
+            echo "No AppImage found to verify"
+            exit 1
+          fi
+
       - name: Upload artifacts (Linux)
         if: inputs.upload-artifacts && contains(inputs.platform, 'ubuntu')
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.asset-prefix }}-${{ inputs.platform }}-${{ inputs.target }}
           path: |
-            target/${{ steps.build-profile.outputs.profile }}/bundle/deb/*.deb
-            target/${{ steps.build-profile.outputs.profile }}/bundle/appimage/*.AppImage
-            target/${{ steps.build-profile.outputs.profile }}/bundle/rpm/*.rpm
+            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/deb/*.deb
+            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/appimage/*.AppImage
+            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/rpm/*.rpm
+          if-no-files-found: error
           retention-days: 30
+
+      - name: Verify Windows MSI package
+        if: contains(inputs.platform, 'windows') && contains(inputs.build-args, 'msi')
+        shell: pwsh
+        run: |
+          $MSI_PATH = Get-ChildItem -Path "target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $MSI_PATH) {
+            Write-Error "No MSI package found to verify"
+            exit 1
+          }
+          Write-Host "MSI package found: $($MSI_PATH.FullName)"
+
+      - name: Verify Windows NSIS package
+        if: contains(inputs.platform, 'windows') && contains(inputs.build-args, 'nsis')
+        shell: pwsh
+        run: |
+          $NSIS_PATH = Get-ChildItem -Path "target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $NSIS_PATH) {
+            Write-Error "No NSIS package found to verify"
+            exit 1
+          }
+          Write-Host "NSIS package found: $($NSIS_PATH.FullName)"
 
       - name: Upload artifacts (Windows)
         if: inputs.upload-artifacts && contains(inputs.platform, 'windows')
@@ -683,8 +760,9 @@ jobs:
         with:
           name: ${{ inputs.asset-prefix }}-${{ inputs.target }}
           path: |
-            target/${{ steps.build-profile.outputs.profile }}/bundle/msi/*.msi
-            target/${{ steps.build-profile.outputs.profile }}/bundle/msi/*.msi.sig
-            target/${{ steps.build-profile.outputs.profile }}/bundle/nsis/*.exe
-            target/${{ steps.build-profile.outputs.profile }}/bundle/nsis/*.exe.sig
+            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/msi/*.msi
+            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/msi/*.msi.sig
+            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/nsis/*.exe
+            target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle/nsis/*.exe.sig
+          if-no-files-found: error
           retention-days: 30

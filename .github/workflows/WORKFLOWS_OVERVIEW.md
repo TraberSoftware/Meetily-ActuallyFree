@@ -3,8 +3,10 @@
 This document provides a quick overview of all available CI/CD workflows in this repository.
 
 **Note:** Standalone workflows are manually dispatched. `build.yml` is a
-reusable `workflow_call` workflow rather than a manual entry point. There are no
-automatic push or pull-request release builds.
+reusable `workflow_call` workflow rather than a manual entry point.
+`release-artifacts.yml` supports manual dispatch and `workflow_call`, but only
+uploads candidate artifacts. There are no automatic push or pull-request release
+builds.
 
 ## Workflow Files
 
@@ -153,9 +155,26 @@ candidate, promotion, rollback, and physical-test procedure.
 **Key Features:**
 - Reusable workflow (called by others)
 - Highly configurable inputs
-- Used by `build-test.yml`
+- Used by `build-test.yml` and `release-artifacts.yml`
 
 **Not directly triggered** - used as a building block
+
+### 6b. **release-artifacts.yml** - Release Candidate Artifacts
+**Purpose:** Build generic candidate installer artifacts without publishing
+
+**Key Features:**
+- Manual dispatch and `workflow_call`
+- Candidate and release-candidate modes with optional signing
+- ARM64 macOS DMG, Windows MSI/NSIS, Ubuntu 22.04 DEB, and Ubuntu 24.04 AppImage/RPM matrix
+- Explicit per-format artifact checks
+- Workflow artifacts only; never creates or modifies GitHub releases
+
+**Triggers:** Manual dispatch or `workflow_call`
+
+**Use When:** Validate a branch's installer builds before a platform-specific release
+
+**Outputs:** Candidate workflow artifacts. These are not universal Windows release
+assets or promotable macOS candidates.
 
 ---
 
@@ -242,6 +261,7 @@ public tag. It downloads the public DMG rather than reusing build-job files.
 ```
 build.yml (reusable)
     |-- build-test.yml (calls build.yml)
+    |-- release-artifacts.yml (calls build.yml; artifacts only)
 
 Standalone (don't use build.yml):
     |-- build-macos.yml
@@ -266,6 +286,7 @@ Standalone (don't use build.yml):
 | `build-windows.yml` | Windows | Optional | Medium | 30 days | Windows dev |
 | `build-linux.yml` | Linux | Optional | Medium | 30 days | Linux dev |
 | `build-test.yml` | All | ON | Slow | 30 days | Pre-release |
+| `release-artifacts.yml` | All | OFF | Slow | 30 days | Candidate artifacts |
 
 ---
 
@@ -286,6 +307,8 @@ meetily-{workflow}-{platform}-{target}-{version}
 
 Secrets depend on the selected workflow. Unsigned macOS candidates,
 `publish-macos.yml`, and the public smoke test require no Apple credentials.
+`release-artifacts.yml` inherits the reusable build's secrets; confirm those
+requirements before the first dispatch, including when signing is disabled.
 
 ### macOS Publication
 
