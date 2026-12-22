@@ -695,10 +695,10 @@ The updater plugin expects an NSIS-compatible executable and verifies the exact
 download against the adjacent signature. Embedding the NSIS engine in the
 bootstrapper does not transfer that signature to the outer executable.
 
-The generic `build.yml` matrix invoked by `release-artifacts.yml` produces
-candidate artifacts only. Its ordinary Windows MSI/NSIS files are not the
-universal setup/updater pair above and must not be used with `latest.json` or
-the Windows release verifier.
+The candidate-only `build-readonly.yml` matrix invoked by `release-artifacts.yml`
+produces candidate artifacts only. Its ordinary Windows MSI/NSIS files are not
+the universal setup/updater pair above and must not be used with `latest.json`
+or the Windows release verifier.
 
 ### Manual setup path
 
@@ -1035,9 +1035,9 @@ Windows and macOS do not share a production-release workflow:
   must not be recreated because it bypassed the platform-specific release
   invariants.
 - `.github/workflows/release-artifacts.yml` is a separate non-publishing entry
-  point for generic `build.yml` candidate artifacts. It never creates or modifies
-  GitHub releases; its artifacts are not universal Windows release assets or
-  promotable macOS candidates.
+  point for candidate-only `build-readonly.yml` artifacts. It never creates or
+  modifies GitHub releases; its artifacts are not universal Windows release
+  assets or promotable macOS candidates.
 - `build-macos.yml` compiles macOS-only Rust, executes both sidecars, validates
   architecture/metadata/resources, installs the app, launches it twice, and
   uploads the DMG, checksum, and build-identity metadata as one candidate.

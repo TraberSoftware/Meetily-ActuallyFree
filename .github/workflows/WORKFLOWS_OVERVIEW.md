@@ -155,11 +155,24 @@ candidate, promotion, rollback, and physical-test procedure.
 **Key Features:**
 - Reusable workflow (called by others)
 - Highly configurable inputs
-- Used by `build-test.yml` and `release-artifacts.yml`
+- Used by `build-test.yml`; `release-artifacts.yml` uses `build-readonly.yml`
 
 **Not directly triggered** - used as a building block
 
-### 6b. **release-artifacts.yml** - Release Candidate Artifacts
+### 6b. **build-readonly.yml** - Read-Only Candidate Build
+**Purpose:** Reusable candidate build path with release publishing disabled
+
+**Key Features:**
+- Reusable `workflow_call` with `contents:read`
+- Target-aware candidate builds and per-format verification
+- No `release-id` or release publishing configuration
+
+**Not directly triggered** - called by `release-artifacts.yml`
+
+This standalone copy avoids nested reusable-workflow permission and secret-forwarding
+issues. Keep its build steps in parity with `build.yml` when shared build behavior changes.
+
+### 6c. **release-artifacts.yml** - Release Candidate Artifacts
 **Purpose:** Build generic candidate installer artifacts without publishing
 
 **Key Features:**
@@ -259,9 +272,10 @@ public tag. It downloads the public DMG rather than reusing build-job files.
 ## Workflow Dependencies
 
 ```
-build.yml (reusable)
-    |-- build-test.yml (calls build.yml)
-    |-- release-artifacts.yml (calls build.yml; artifacts only)
+build.yml (reusable, write-compatible)
+    |-- build-test.yml
+build-readonly.yml (reusable, contents:read)
+    |-- release-artifacts.yml (candidate artifacts only)
 
 Standalone (don't use build.yml):
     |-- build-macos.yml
@@ -286,6 +300,7 @@ Standalone (don't use build.yml):
 | `build-windows.yml` | Windows | Optional | Medium | 30 days | Windows dev |
 | `build-linux.yml` | Linux | Optional | Medium | 30 days | Linux dev |
 | `build-test.yml` | All | ON | Slow | 30 days | Pre-release |
+| `build-readonly.yml` | All | OFF | Slow | 30 days | Read-only candidate build |
 | `release-artifacts.yml` | All | OFF | Slow | 30 days | Candidate artifacts |
 
 ---

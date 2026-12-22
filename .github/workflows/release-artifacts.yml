@@ -47,12 +47,11 @@ jobs:
           - platform: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             build-args: "--bundles appimage,rpm"
-    uses: ./.github/workflows/build.yml
+    uses: ./.github/workflows/build-readonly.yml
     with:
       platform: ${{ matrix.platform }}
       target: ${{ matrix.target }}
       build-args: ${{ matrix.build-args }}
-      release-id: ""
       asset-prefix: meetily-${{ inputs.artifact-kind }}
       upload-artifacts: true
       sign-binaries: ${{ inputs.sign-binaries }}

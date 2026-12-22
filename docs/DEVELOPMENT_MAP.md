@@ -406,10 +406,10 @@ The universal Windows build script is
 variants; the runtime payload must match the one validated in tests. Validate with
 `node frontend/scripts/verify-windows-release.mjs`.
 
-The reusable `build.yml` matrix called by `.github/workflows/release-artifacts.yml`
-provides non-publishing candidate artifacts for macOS DMG, Windows MSI/NSIS,
-Ubuntu 22.04 DEB, and Ubuntu 24.04 AppImage/RPM through `workflow_dispatch` or
-`workflow_call`. Target-aware paths and per-format checks fail when requested
+The candidate-only reusable `build-readonly.yml` matrix called by
+`.github/workflows/release-artifacts.yml` provides non-publishing artifacts for
+macOS DMG, Windows MSI/NSIS, Ubuntu 22.04 DEB, and Ubuntu 24.04 AppImage/RPM
+through `workflow_dispatch` or `workflow_call`. Target-aware paths and per-format checks fail when requested
 bundles or upload files are missing. These artifacts are not universal Windows
 release assets or promotable macOS candidates; publication remains
 platform-specific, and static YAML validation does not replace native package
