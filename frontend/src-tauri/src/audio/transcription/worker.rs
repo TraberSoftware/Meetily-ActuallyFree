@@ -14,6 +14,7 @@ use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::diarization::{live_nemotron, online, voice_profiles};
 use crate::diagnostics::{LiveEngine, LiveError, LivePhase, LiveWorker};
 use crate::state::AppState;
+use crate::whisper_engine::{LanguageRequest, LanguageSession};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -82,6 +83,10 @@ pub fn start_transcription_task<R: Runtime>(
     transcription_engine: TranscriptionEngine,
     recording_id: String,
 ) -> tokio::task::JoinHandle<()> {
+    // The selected mode belongs to this recording, not to the shared engine.
+    let language_preference = crate::get_language_preference_internal();
+    let language_session = Arc::new(tokio::sync::Mutex::new(LanguageSession::default()));
+
     tokio::spawn(async move {
         info!("Starting transcription task");
 
@@ -118,6 +123,8 @@ pub fn start_transcription_task<R: Runtime>(
             let chunks_completed_clone = chunks_completed.clone();
             let input_finished_clone = input_finished.clone();
             let chunks_queued_clone = chunks_queued.clone();
+            let language_preference = language_preference.clone();
+            let language_session = language_session.clone();
 
             workers.push(async move {
                 let live = LiveWorker::start(match &engine_clone {
@@ -212,6 +219,8 @@ pub fn start_transcription_task<R: Runtime>(
                                 &engine_clone,
                                 chunk,
                                 vocabulary_clone.as_deref(),
+                                language_preference.clone(),
+                                language_session.clone(),
                             ).await;
                             live.result(match &result {
                                 Ok(_) => Ok(()),
@@ -472,6 +481,8 @@ async fn transcribe_chunk_with_provider(
     engine: &TranscriptionEngine,
     chunk: AudioChunk,
     vocabulary: Option<&str>,
+    language: Option<String>,
+    language_session: Arc<tokio::sync::Mutex<LanguageSession>>,
 ) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
     // Convert to 16kHz mono for transcription
     let transcription_data = if chunk.sample_rate != 16000 {
@@ -521,8 +532,13 @@ async fn transcribe_chunk_with_provider(
     // Transcribe using the appropriate engine (with improved error handling)
     match engine {
         TranscriptionEngine::Whisper(whisper_engine) => {
-            // Get language preference from global state
-            let language = crate::get_language_preference_internal();
+            let language = {
+                let mut session = language_session.lock().await;
+                whisper_engine
+                    .resolve_language(&speech_samples, language, &mut session)
+                    .await
+            }
+            .map_err(|error| TranscriptionError::EngineFailed(error.to_string()))?;
 
             match whisper_engine
                 .transcribe_audio_with_confidence(speech_samples, language, vocabulary)
@@ -583,8 +599,11 @@ async fn transcribe_chunk_with_provider(
             }
         }
         TranscriptionEngine::Provider(provider) => {
-            // NEW: Trait-based provider (clean, unified interface)
-            let language = crate::get_language_preference_internal();
+            if LanguageRequest::parse(language.as_deref()).is_detect_once() {
+                return Err(TranscriptionError::UnsupportedLanguage(
+                    "Detect-once language mode requires direct Whisper transcription".into(),
+                ));
+            }
 
             match provider.transcribe(speech_samples, language, vocabulary).await {
                 Ok(result) => {

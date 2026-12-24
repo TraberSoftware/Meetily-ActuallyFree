@@ -6,6 +6,7 @@ use log::{info, warn, error, debug};
 use serde::{Serialize, Deserialize};
 
 use super::whisper_engine::WhisperEngine;
+use super::language::LanguageRequest;
 use super::system_monitor::SystemMonitor;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +358,11 @@ impl ParallelProcessor {
 
         // Get language preference
         let language = crate::get_language_preference_internal();
+        if LanguageRequest::parse(language.as_deref()).is_detect_once() {
+            return Err(anyhow!(
+                "Detect-once language mode is not supported by the legacy parallel processor"
+            ));
+        }
 
         // Transcribe with timeout to prevent hanging
         let transcription_future =

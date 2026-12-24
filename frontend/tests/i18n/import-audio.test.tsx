@@ -98,10 +98,11 @@ const requests = (command: string) => invoke.mock.calls.filter(([name]) => name 
 
 test('every transcription option has an English and Chinese label for the same Whisper code', () => {
   expect(LANGUAGES.map(({ code }) => code).join(' ')).toBe(
-    'auto auto-translate en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt',
+    'auto auto-translate auto-single en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt',
   )
   for (const { code, labelKey, name } of LANGUAGES) {
-    expect(labelKey).toBe(`models.languages.${code === 'auto-translate' ? 'autoTranslate' : code}`)
+    const messageKey = code === 'auto-translate' ? 'autoTranslate' : code === 'auto-single' ? 'autoSingle' : code
+    expect(labelKey).toBe(`models.languages.${messageKey}`)
     expect(translate('en', labelKey)).toBe(name)
     expect(translate('zh-CN', labelKey)).toMatch(/\p{Script=Han}/u)
   }
@@ -147,6 +148,16 @@ test('import keeps the title and Whisper choice and applies the independent summ
   expect(sidebar.refetchMeetings).toHaveBeenCalledTimes(1)
   expect(view.values.get('primaryLanguage')).toBe('fr')
   expect(view.storage.setItem).not.toHaveBeenCalled()
+})
+
+test('Whisper import sends auto-single for detect-once transcription', async () => {
+  const { root, button } = await showImport()
+  advanced(root)
+  act(() => selects(root)[0].onChange('auto-single'))
+  await act(async () => button('Import').props.onClick())
+  expect(requests('start_import_audio_command')).toEqual([{
+    sourcePath: file.path, title: file.filename, language: 'auto-single', provider: 'whisper', model: whisper,
+  }])
 })
 
 test('Parakeet import keeps automatic detection, cancellation ignores late completion after a switch', async () => {
@@ -224,6 +235,16 @@ test('manual retranscription retains the vocabulary draft, scope and IPC languag
   }]])
   expect(listen).not.toHaveBeenCalled()
   expect(close.mock.calls).toEqual([[false]])
+})
+
+test('manual retranscription sends auto-single for detect-once transcription', async () => {
+  const { root, button } = await showRetranscription()
+  act(() => selects(root)[0].onChange('auto-single'))
+  await act(async () => button('Add to queue').props.onClick())
+  expect(enqueue.mock.calls).toHaveLength(1)
+  expect(enqueue.mock.calls[0][1]).toMatchObject({
+    meetingFolderPath, language: 'auto-single', model: whisper, provider: 'whisper',
+  })
 })
 
 test('a queue admission failure retains the native diagnostic across language changes', async () => {

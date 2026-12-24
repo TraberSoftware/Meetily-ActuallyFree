@@ -13,6 +13,8 @@ let pendingRead: Promise<QueueSnapshot> | undefined;
 let pendingConfig: Promise<{ provider: string; model: string }> | undefined;
 let pendingReply: Promise<void> | undefined;
 let admissionError: string | undefined;
+let selectedLanguage: string | null = null;
+let whisperModels: Array<{ name: string; status: string }> = [];
 let sequence = 0;
 const admitted = () => calls.filter(([name]) => name === 'start_retranscription_command');
 function row(meetingId: string, options: Partial<RetranscriptionJob> = {}): RetranscriptionJob {
@@ -62,10 +64,10 @@ mock.module('@tauri-apps/api/core', () => ({ invoke: async (name: string, args: 
   if (name === 'api_get_vocabulary') return { meeting: '', global: '' };
   if (name === 'api_get_post_call_transcript_config') return pendingConfig ?? { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v2' };
   if (name === 'parakeet_get_available_models') return [{ name: 'parakeet-tdt-0.6b-v2', status: 'Available' }];
-  if (name === 'whisper_get_available_models') return [];
+  if (name === 'whisper_get_available_models') return whisperModels;
 } }));
 mock.module('@/hooks/useDiarizationEngine', () => ({ useDiarizationEngine: () => ({ engine: 'nemotron', isNemotron: true }) }));
-mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedLanguage: null, transcriptModelConfig: {} }) }));
+mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedLanguage, transcriptModelConfig: {} }) }));
 mock.module('@/lib/parakeet', () => ({ isVisibleParakeetModel: () => true }));
 mock.module('@/lib/workspace-api', () => ({ announceChange: () => {} }));
 const wrap = ({ children }: any) => <>{children}</>;
@@ -118,7 +120,7 @@ const control = (name: string) => root.root.findAllByType('button').find(node =>
 beforeEach(() => {
   storage.clear(); calls.length = 0; refreshA.mockClear(); refreshB.mockClear(); completeA.mockClear(); completeB.mockClear();
   snapshot = empty(); pendingRead = undefined; admissionError = undefined; sequence = 0;
-  pendingConfig = undefined; pendingReply = undefined;
+  pendingConfig = undefined; pendingReply = undefined; selectedLanguage = null; whisperModels = [];
 });
 afterEach(async () => { await act(async () => root?.unmount()); events.clear(); });
 
@@ -137,6 +139,35 @@ test('navigation retains work; completion refreshes only its meeting on return',
   expect(refreshA).toHaveBeenCalledTimes(1);
   expect(completeA).toHaveBeenCalledTimes(1);
   expect(root.root.findAllByType('section')).toHaveLength(0);
+});
+
+test('post-call sends auto-single to Whisper', async () => {
+  selectedLanguage = 'auto-single';
+  pendingConfig = Promise.resolve({ provider: 'whisper', model: 'fixture' });
+  whisperModels = [{ name: 'fixture', status: 'Available' }];
+  await act(async () => { root = create(<App />); });
+  await act(async () => button('Auto-detect & continue').props.onClick());
+  expect(admitted()).toHaveLength(1);
+  expect(admitted()[0][1]).toMatchObject({ language: 'auto-single', model: 'fixture', provider: 'whisper' });
+});
+
+test('post-call keeps auto language null for Whisper', async () => {
+  selectedLanguage = 'auto';
+  pendingConfig = Promise.resolve({ provider: 'whisper', model: 'fixture' });
+  whisperModels = [{ name: 'fixture', status: 'Available' }];
+  await act(async () => { root = create(<App />); });
+  await act(async () => button('Auto-detect & continue').props.onClick());
+  expect(admitted()).toHaveLength(1);
+  expect(admitted()[0][1].language).toBeNull();
+});
+
+test('post-call Parakeet ignores auto-single and sends no language', async () => {
+  selectedLanguage = 'auto-single';
+  pendingConfig = Promise.resolve({ provider: 'parakeet', model: 'parakeet-tdt-0.6b-v2' });
+  await act(async () => { root = create(<App />); });
+  await act(async () => button('Auto-detect & continue').props.onClick());
+  expect(admitted()).toHaveLength(1);
+  expect(admitted()[0][1]).toMatchObject({ language: null, provider: 'parakeet' });
 });
 
 test('keep-live dismisses without enhancement or diarization', async () => {

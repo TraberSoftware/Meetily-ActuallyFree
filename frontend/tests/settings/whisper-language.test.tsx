@@ -120,9 +120,9 @@ test('idle Settings saves once, rehydrates Mandarin, and keeps Auto distinct fro
   expect(select().disabled).toBe(false);
   expect(sync.mock.calls).toEqual([['auto']]);
   const options = language().findAllByType(Item).filter(item => item.props.value);
-  expect(options.slice(0, 4).map(item => [item.props.value, item.props.children[0]])).toEqual([
+  expect(options.slice(0, 5).map(item => [item.props.value, item.props.children[0]])).toEqual([
     ['auto', 'Auto Detect (Original Language)'], ['auto-translate', 'Auto Detect (Translate to English)'],
-    ['en', 'English'], ['zh', 'Mandarin Chinese'],
+    ['auto-single', 'Detect Once (Original Language)'], ['en', 'English'], ['zh', 'Mandarin Chinese'],
   ]);
   await act(async () => select().onValueChange('zh'));
   expect(save.mock.calls).toEqual([['primaryLanguage', 'zh']]);
@@ -135,6 +135,17 @@ test('idle Settings saves once, rehydrates Mandarin, and keeps Auto distinct fro
   expect(JSON.stringify(root.toJSON())).toContain('Live Parakeet does not use this setting');
   await config.ensureLanguageReady();
   expect(sync.mock.calls).toEqual([['auto'], ['zh'], ['zh']]);
+});
+
+test('single-language detection explains that it keeps the original language without translating', async () => {
+  prefs.set('primaryLanguage', 'auto-single');
+  await mount();
+  expect(select().value).toBe('auto-single');
+  expect(sync.mock.calls).toEqual([['auto-single']]);
+  const rendered = JSON.stringify(root.toJSON());
+  expect(rendered).toContain('Detect Once (Original Language)');
+  expect(rendered).toContain('Detects the language once from the initial audio');
+  expect(rendered).toContain('does not translate to English');
 });
 
 test('IPC rejection preserves the saved choice and Start retries the last good language', async () => {

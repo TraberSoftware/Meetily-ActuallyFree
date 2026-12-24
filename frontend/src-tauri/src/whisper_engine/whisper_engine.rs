@@ -4,8 +4,9 @@ use std::path::{PathBuf};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
-use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperToken, FullParams, SamplingStrategy};
+use whisper_rs::{get_lang_str, WhisperContext, WhisperContextParameters, WhisperToken, FullParams, SamplingStrategy};
 use serde::{Serialize, Deserialize};
+use super::language::{LanguageRequest, LanguageSession};
 use anyhow::{Result, anyhow};
 use reqwest::Client;
 use tokio::fs;
@@ -587,6 +588,64 @@ impl WhisperEngine {
         repeated_words as f32 / total_words
     }
     
+    fn language_params(language: Option<String>) -> Result<(Option<String>, bool)> {
+        match LanguageRequest::parse(language.as_deref()) {
+            LanguageRequest::Auto => Ok((None, false)),
+            LanguageRequest::AutoTranslate => Ok((None, true)),
+            LanguageRequest::DetectOnce => Err(anyhow!(
+                "Detect-once language mode requires a per-operation language session"
+            )),
+            LanguageRequest::Explicit(code) => Ok((Some(code), false)),
+        }
+    }
+
+    /// Detect the spoken language without producing a transcript.
+    pub async fn detect_language(&self, audio_data: &[f32]) -> Result<String> {
+        if audio_data.is_empty() {
+            return Err(anyhow!("Cannot detect language from empty audio"));
+        }
+
+        let ctx_lock = self.current_context.read().await;
+        let ctx = ctx_lock.as_ref()
+            .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
+        let mut state = ctx.create_state()?;
+        let threads = crate::audio::HardwareProfile::detect()
+            .get_whisper_config()
+            .max_threads
+            .unwrap_or(1)
+            .max(1);
+
+        state.pcm_to_mel(audio_data, threads)?;
+        let (language_id, probabilities) = state.lang_detect(0, threads)?;
+        if language_id < 0 {
+            return Err(anyhow!("Whisper returned an invalid language id {language_id}"));
+        }
+        let confidence = probabilities
+            .get(language_id as usize)
+            .copied()
+            .ok_or_else(|| anyhow!("Whisper returned no probability for language id {language_id}"))?;
+        let code = get_lang_str(language_id)
+            .ok_or_else(|| anyhow!("Whisper returned an unknown language id {language_id}"))?;
+        log::info!("Whisper detected language '{code}' (confidence {confidence:.3})");
+        Ok(code.to_string())
+    }
+
+    /// Resolve the language for one transcription operation.
+    ///
+    /// Detect-once caches only the resulting code in the caller-owned session.
+    /// Other modes are returned unchanged so their existing per-chunk behavior
+    /// remains intact.
+    pub async fn resolve_language(
+        &self,
+        audio_data: &[f32],
+        language: Option<String>,
+        session: &mut LanguageSession,
+    ) -> Result<Option<String>> {
+        session
+            .resolve(language, || self.detect_language(audio_data))
+            .await
+    }
+
     /// Transcribe audio with streaming support for partial results and adaptive quality
     pub async fn transcribe_audio_with_confidence(
         &self,
@@ -594,6 +653,12 @@ impl WhisperEngine {
         language: Option<String>,
         initial_prompt: Option<&str>,
     ) -> Result<(String, f32, bool)> {
+        if LanguageRequest::parse(language.as_deref()).is_detect_once() {
+            return Err(anyhow!(
+                "Detect-once language mode requires a per-operation language session"
+            ));
+        }
+
         let ctx_lock = self.current_context.read().await;
         let ctx = ctx_lock.as_ref()
             .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
@@ -613,16 +678,10 @@ impl WhisperEngine {
             params.set_tokens(&prompt_tokens);
         }
 
-        // Configure with adaptive settings
-        // If language is "auto" or None, use automatic language detection (pass None)
-        // If language is "auto-translate", enable translation to English
-        // Otherwise, use the specified language code
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
-        };
-        params.set_language(language_code);
+        // Configure with adaptive settings. Detect-once is resolved by the
+        // caller-owned session before this method is invoked.
+        let (language_code, should_translate) = Self::language_params(language)?;
+        params.set_language(language_code.as_deref());
         params.set_translate(should_translate);
 
         // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics
@@ -721,6 +780,11 @@ impl WhisperEngine {
         language: Option<String>,
         initial_prompt: Option<&str>,
     ) -> Result<String> {
+        // This entry point transcribes one buffer, so a local session is enough
+        // to detect once and then reuse that code for this call.
+        let mut session = LanguageSession::default();
+        let language = self.resolve_language(&audio_data, language, &mut session).await?;
+
         let ctx_lock = self.current_context.read().await;
         let ctx = ctx_lock.as_ref()
             .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
@@ -740,16 +804,10 @@ impl WhisperEngine {
             params.set_tokens(&prompt_tokens);
         }
 
-        // Configure for good quality
-        // If language is "auto" or None, use automatic language detection (pass None)
-        // If language is "auto-translate", enable translation to English
-        // Otherwise, use the specified language code
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
-        };
-        params.set_language(language_code);
+        // Configure for good quality. Detect-once has already been resolved
+        // into an explicit source language for this single-buffer call.
+        let (language_code, should_translate) = Self::language_params(language)?;
+        params.set_language(language_code.as_deref());
         params.set_translate(should_translate);
 
         // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics

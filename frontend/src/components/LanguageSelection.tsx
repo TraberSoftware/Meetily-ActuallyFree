@@ -3,17 +3,20 @@ import { AlertTriangle, Globe, Languages } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useConfig } from '@/contexts/ConfigContext';
+import { useI18n, type MessageKey } from '@/i18n';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 
 export interface Language {
   code: string;
   name: string;
+  labelKey?: MessageKey;
 }
 
 // ISO 639-1 language codes supported by Whisper
 const LANGUAGES: Language[] = [
   { code: 'auto', name: 'Auto Detect (Original Language)' },
   { code: 'auto-translate', name: 'Auto Detect (Translate to English)' },
+  { code: 'auto-single', name: 'Detect Once (Original Language)', labelKey: 'models.languages.autoSingle' },
   { code: 'en', name: 'English' },
   { code: 'zh', name: 'Mandarin Chinese' },
   { code: 'de', name: 'German' },
@@ -116,6 +119,7 @@ const LANGUAGES: Language[] = [
 ];
 
 export function LanguageSelection() {
+  const { t } = useI18n();
   const { selectedLanguage, setSelectedLanguage, languageLocked, languageSyncing, transcriptModelConfig } = useConfig();
 
   const handleLanguageChange = async (languageCode: string) => {
@@ -128,7 +132,7 @@ export function LanguageSelection() {
       void Analytics.track('language_selected', {
         language_code: languageCode,
         language_name: selectedLang?.name || 'Unknown',
-        is_auto_detect: (languageCode === 'auto').toString(),
+        is_auto_detect: (languageCode === 'auto' || languageCode === 'auto-single').toString(),
         is_auto_translate: (languageCode === 'auto-translate').toString()
       }).catch(console.error);
 
@@ -166,8 +170,8 @@ export function LanguageSelection() {
           <SelectContent>
             {LANGUAGES.map((language) => (
               <SelectItem key={language.code} value={language.code}>
-                {language.name}
-                {language.code !== 'auto' && language.code !== 'auto-translate' && (
+                {language.labelKey ? t(language.labelKey) : language.name}
+                {language.code !== 'auto' && language.code !== 'auto-translate' && language.code !== 'auto-single' && (
                   <span className="ml-1.5 text-af-text-4">{language.code}</span>
                 )}
               </SelectItem>
@@ -196,6 +200,12 @@ export function LanguageSelection() {
               <div>
                 <p className="font-medium text-af-text">Asks Whisper to translate speech into English.</p>
               </div>
+            </div>
+          )}
+          {selectedLanguage === 'auto-single' && (
+            <div className="flex gap-2.5 rounded-lg border border-af-accent/35 bg-af-accent/10 px-3 py-2.5 text-af-text-2">
+              <Languages className="mt-px h-4 w-4 shrink-0 text-af-accent" />
+              <p>{t('models.autoSingleHelp')}</p>
             </div>
           )}
         </div>

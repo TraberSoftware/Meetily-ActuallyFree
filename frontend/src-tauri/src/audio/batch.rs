@@ -4,7 +4,10 @@
 
 use super::common::{acquire_stt_batch_lease, SttBatchLease};
 use super::retranscription::QUEUE;
-use crate::{parakeet_engine::ParakeetEngine, whisper_engine::WhisperEngine};
+use crate::{
+    parakeet_engine::ParakeetEngine,
+    whisper_engine::{LanguageSession, WhisperEngine},
+};
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -61,6 +64,15 @@ pub(super) trait BatchEngine: Send + 'static {
         vocabulary: Option<&str>,
     ) -> Result<(String, f32)>;
 
+    async fn resolve_language(
+        &self,
+        _samples: &[f32],
+        language: Option<String>,
+        _session: &mut LanguageSession,
+    ) -> Result<Option<String>> {
+        Ok(language)
+    }
+
     async fn unload(self);
 }
 
@@ -116,6 +128,18 @@ impl BatchEngine for Engine {
         }
     }
 
+    async fn resolve_language(
+        &self,
+        samples: &[f32],
+        language: Option<String>,
+        session: &mut LanguageSession,
+    ) -> Result<Option<String>> {
+        match self {
+            Self::Whisper(model) => Ok(model.resolve_language(samples, language, session).await?),
+            Self::Parakeet(_) => Ok(language),
+        }
+    }
+
     async fn unload(self) {
         match self {
             Self::Whisper(model) => model.unload_model().await,
@@ -128,6 +152,7 @@ pub(super) struct Batch<E = Engine> {
     control: Control,
     load: Arc<dyn Fn() -> Result<E> + Send + Sync>,
     resident: Option<(SttBatchLease, E)>,
+    language_session: Arc<tokio::sync::Mutex<LanguageSession>>,
 }
 
 impl Batch {
@@ -149,6 +174,7 @@ impl<E: BatchEngine> Batch<E> {
             control,
             load: Arc::new(load),
             resident: None,
+            language_session: Arc::new(tokio::sync::Mutex::new(LanguageSession::default())),
         }
     }
 
@@ -217,9 +243,15 @@ impl<E: BatchEngine> Batch<E> {
         self.checkpoint().await?;
         let (lease, engine) = self.resident.take().expect("checkpoint loaded model");
         let vocabulary = vocabulary.map(str::to_owned);
+        let language_session = self.language_session.clone();
         let (lease, engine, result) = tokio::task::spawn_blocking(move || {
-            let result =
-                Handle::current().block_on(engine.infer(samples, language, vocabulary.as_deref()));
+            let result = Handle::current().block_on(async {
+                let language = {
+                    let mut session = language_session.lock().await;
+                    engine.resolve_language(&samples, language, &mut session).await?
+                };
+                engine.infer(samples, language, vocabulary.as_deref()).await
+            });
             (lease, engine, result)
         })
         .await?;

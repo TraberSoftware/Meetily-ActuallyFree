@@ -1,10 +1,11 @@
 import type { MessageKey } from '@/i18n';
 
-// Whisper accepts the original language codes and two automatic modes.
+// Whisper accepts the original language codes and three automatic modes.
 // Only labelKey changes the rendered option; code is the command value.
 export const LANGUAGES = [
   { code: 'auto', name: 'Auto Detect (Original Language)', labelKey: 'models.languages.auto' },
   { code: 'auto-translate', name: 'Auto Detect (Translate to English)', labelKey: 'models.languages.autoTranslate' },
+  { code: 'auto-single', name: 'Detect Once (Original Language)', labelKey: 'models.languages.autoSingle' },
   { code: 'en', name: 'English', labelKey: 'models.languages.en' },
   { code: 'zh', name: 'Chinese', labelKey: 'models.languages.zh' },
   { code: 'de', name: 'German', labelKey: 'models.languages.de' },

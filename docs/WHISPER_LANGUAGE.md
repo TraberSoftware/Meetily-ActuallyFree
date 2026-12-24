@@ -8,7 +8,10 @@ it for post-call Whisper or a later switch to live Whisper.
 
 `ConfigContext` reads `primaryLanguage` independently of display and summary
 language. Unset means `auto` (original language); `auto-translate` requests
-English translation. Mandarin Chinese uses `zh`, English `en`. The context
+English translation. `auto-single`, labelled **Detect Once (Original Language)**,
+detects once from the first eligible non-silent audio chunk or segment and then
+keeps that original language for the whole operation; it does not translate to
+English. Mandarin Chinese uses `zh`, English `en`. The context
 owns `set_language_preference`, persists only after native acknowledgement,
 and shares a pending sync with `useRecordingStart`. A storage failure rolls
 native state back to the previous preference. If rollback fails too, Start
@@ -23,11 +26,28 @@ prevents capture. Parakeet startup does not depend on this IPC.
 `PostCallProcessingWorker` continues to
 pass the selected language to Whisper and no language to Parakeet.
 
-The native worker consults the preference per chunk. The UI and setter lock
-through startup, recording, pause, stopping, processing and saving, even if
-the recording flag clears before the last chunk. This is a frontend guard,
-not a native per-session snapshot. `tests/settings/whisper-language.test.tsx`
-exercises the Settings route and start hook with React test renderer, delayed
-provider and language responses, storage failure, synthetic preferences
-and mocked IPC, recording state and select primitives. It does not qualify
-desktop interaction, real speech recognition or translation accuracy.
+For `auto` and `auto-translate`, the native worker continues to consult the
+preference per chunk. For `auto-single`, the worker snapshots the preference at
+recording start and owns a `LanguageSession`. The first eligible chunk is
+detected with whisper-rs `pcm_to_mel` and `lang_detect`, without producing a
+transcript; the resulting code is then passed explicitly to later chunks,
+including microphone and system audio. The session lives outside the shared
+Whisper engine and is fresh for each recording. Imports and retranscription jobs
+own the equivalent session in `audio/batch.rs`, so it survives pauses and model
+reloads but is not shared between jobs. Detection failure never silently falls
+back to per-chunk auto: live emits a warning and skips the failed chunk, while a
+later chunk may retry; import and queued jobs fail instead. The direct
+single-buffer command uses a local session, and the legacy parallel processor
+explicitly rejects this mode.
+
+The UI and setter lock through startup, recording, pause, stopping, processing
+and saving, even if the recording flag clears before the last chunk. This is a
+frontend guard; the native recording session is now the ownership boundary for
+detect-once state. `tests/settings/whisper-language.test.tsx` exercises the
+Settings route and start hook with React test renderer, delayed provider and
+language responses, storage failure, synthetic preferences and mocked IPC,
+recording state and select primitives. Native `whisper_engine::language` tests
+cover mode parsing and one-detection/reuse behavior, and the controlled
+retranscription segment-loop test verifies one detection across all segments.
+These tests do not qualify desktop interaction, real speech recognition,
+translation accuracy or detection quality on a particular recording.

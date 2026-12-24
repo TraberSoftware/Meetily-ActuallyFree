@@ -1,5 +1,6 @@
 use super::*;
 use crate::audio::{common::create_transcript_segments, constants::AUDIO_EXTENSIONS};
+use crate::whisper_engine::LanguageSession;
 
 #[derive(Debug)]
 enum Call {
@@ -29,6 +30,40 @@ impl BatchEngine for ControlledEngine {
     async fn unload(self) {
         self.0.send(Call::Unload).unwrap();
     }
+}
+
+struct DetectOnceEngine {
+    detections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    languages: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+impl BatchEngine for DetectOnceEngine {
+    async fn resolve_language(
+        &self,
+        _samples: &[f32],
+        language: Option<String>,
+        session: &mut LanguageSession,
+    ) -> Result<Option<String>> {
+        let detections = self.detections.clone();
+        session
+            .resolve(language, move || async move {
+                detections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ja".to_string())
+            })
+            .await
+    }
+
+    async fn infer(
+        &self,
+        _samples: Vec<f32>,
+        language: Option<String>,
+        _vocabulary: Option<&str>,
+    ) -> Result<(String, f32)> {
+        self.languages.lock().unwrap().push(language);
+        Ok(("transcript".into(), 1.0))
+    }
+
+    async fn unload(self) {}
 }
 
 fn controlled_asr(
@@ -82,6 +117,72 @@ fn controlled_asr(
         result
     });
     (log, task)
+}
+
+#[tokio::test]
+async fn detect_once_language_is_reused_for_every_segment_in_a_job() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let _test = LIVE_TEST.lock().await;
+    let id = "controlled-detect-once";
+    QUEUE
+        .add(id.into(), id.into(), id.into(), Kind::Manual)
+        .unwrap();
+    QUEUE.turn(id).await.unwrap();
+
+    let detections = Arc::new(AtomicUsize::new(0));
+    let languages = Arc::new(Mutex::new(Vec::new()));
+    let engine_detections = detections.clone();
+    let engine_languages = languages.clone();
+    let batch = Batch::with_loader(Control::Job(id.into()), move || {
+        Ok(DetectOnceEngine {
+            detections: engine_detections.clone(),
+            languages: engine_languages.clone(),
+        })
+    });
+    let segments = (1..=3)
+        .map(|index| {
+            let start = index as f64 * 1000.0;
+            (
+                SpeechSegment {
+                    samples: vec![0.1; 3200],
+                    start_timestamp_ms: start,
+                    end_timestamp_ms: start + 200.0,
+                    confidence: 1.0,
+                },
+                Some(CaptureSource::Mic),
+            )
+        })
+        .collect();
+    let audio = Prepared {
+        segments,
+        duration_seconds: 4.0,
+        recording_start: test_recording_start(),
+    };
+
+    let result = transcribe(
+        id,
+        batch,
+        Some("auto-single".into()),
+        None,
+        audio,
+    )
+    .await;
+    QUEUE.finish(
+        id,
+        result.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")),
+    );
+    result.unwrap();
+
+    assert_eq!(detections.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *languages.lock().unwrap(),
+        vec![Some("ja".into()), Some("ja".into()), Some("ja".into())]
+    );
+    QUEUE.control(id, Action::Dismiss).unwrap();
 }
 
 #[tokio::test]

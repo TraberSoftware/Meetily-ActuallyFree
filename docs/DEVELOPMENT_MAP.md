@@ -251,7 +251,8 @@ speaker dialogs, including native activation events and stale-response guards.
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
 See [Whisper transcription language](WHISPER_LANGUAGE.md) for the shared Whisper
-preference, recording lock and startup synchronization.
+preference, per-operation detect-once language state, recording lock and startup
+synchronization.
 See [Interface language](I18N.md) for automatic device-language detection,
 English, Simplified Chinese, Japanese setup and live-switch tests. The
 display preference is independent of transcription and summary languages.

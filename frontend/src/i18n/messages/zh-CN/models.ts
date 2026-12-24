@@ -203,6 +203,7 @@ const models: Messages['models'] = {
   currentLabel: '当前：',
   autoDetectWarningTitle: '自动检测可能会选错语言',
   autoDetectWarningDesc: '为了获得最佳准确率，请选择人们实际所说的语言。',
+  autoSingleHelp: '从初始音频中检测一次语言，然后始终保留检测到的原始语言进行完整转写，不会翻译为英语。',
   translatedToEnglishTitle: '转写内容将翻译为英语',
   translatedToEnglishDesc: '当你需要英文笔记时，适合多语言的会议。',
   transcriptionOptimizedFor: '转写将针对 {language} 进行优化',
@@ -223,6 +224,7 @@ const models: Messages['models'] = {
   languages: {
     auto: '自动检测（原始语言）',
     autoTranslate: '自动检测（翻译为英语）',
+    autoSingle: '单次检测（原始语言）',
     en: '英语',
     zh: '中文',
     zhTw: '繁体中文',

@@ -201,6 +201,7 @@ const models = {
   currentLabel: 'Current:',
   autoDetectWarningTitle: 'Auto detect can pick the wrong language',
   autoDetectWarningDesc: 'For the best accuracy, choose the language people speak.',
+  autoSingleHelp: 'Detects the language once from the initial audio, then keeps the detected original language for the entire transcription. It does not translate to English.',
   translatedToEnglishTitle: 'Transcripts are translated to English',
   translatedToEnglishDesc:
     'Useful for meetings in several languages when you want English notes.',
@@ -222,6 +223,7 @@ const models = {
   languages: {
     auto: 'Auto Detect (Original Language)',
     autoTranslate: 'Auto Detect (Translate to English)',
+    autoSingle: 'Detect Once (Original Language)',
     en: 'English',
     zh: 'Chinese',
     zhTw: 'Traditional Chinese',
