@@ -568,14 +568,16 @@ jobs:
             TARGET=$(rustc -vV | grep "host:" | awk '{print $2}')
           fi
 
-          # Build llama-helper from workspace root
+          # Build llama-helper and cohere-helper from workspace root
           cargo build --release -p llama-helper $LLAMA_FEATURES --target "$TARGET"
+          cargo build --release -p cohere-helper $LLAMA_FEATURES --target "$TARGET"
 
           # Copy binary to binaries directory
           mkdir -p frontend/src-tauri/binaries
           cp target/$TARGET/release/llama-helper frontend/src-tauri/binaries/llama-helper-${TARGET}
+          cp target/$TARGET/release/cohere-helper frontend/src-tauri/binaries/cohere-helper-${TARGET}
 
-          echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${TARGET}"
+          echo "Copied llama-helper and cohere-helper to frontend/src-tauri/binaries/"
           ls -la frontend/src-tauri/binaries/
 
       - name: Cache FFmpeg binary
