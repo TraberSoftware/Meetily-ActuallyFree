@@ -14,6 +14,7 @@ use super::vad::{get_speech_chunks_checked, SpeechSegment};
 use crate::api::TranscriptSegment;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::state::AppState;
+use crate::whisper_engine::LanguageRequest;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
@@ -89,6 +90,7 @@ struct Request {
     target: Target,
     language: Option<String>,
     model_ref: BatchModelRef,
+    detection_model: Option<String>,
     vocabulary: Option<String>,
     post_call: Option<PostCall>,
 }
@@ -146,6 +148,20 @@ pub async fn start_retranscription_command<R: Runtime>(
     };
     let model_ref = BatchModelRef::from_provider(provider, model)
         .map_err(|error| error.to_string())?;
+    let detection_model = if model_ref.provider == BatchProvider::Cohere
+        && LanguageRequest::parse(language.as_deref()).is_detect_once()
+        && !post_call.as_ref().is_some_and(|pass| pass.speakers_only)
+    {
+        Some(
+            super::import::get_configured_model(&app, "whisper")
+                .await
+                .map_err(|error| {
+                    format!("Cohere detect-once requires Whisper for language detection: {error}")
+                })?,
+        )
+    } else {
+        None
+    };
     // The vocabulary form also saves a user preference. Reject duplicates,
     // deleted meetings and overflow before editing either vocabulary.
     if let Some(terms) = vocabulary_terms.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -175,6 +191,7 @@ pub async fn start_retranscription_command<R: Runtime>(
         target,
         language,
         model_ref,
+        detection_model,
         vocabulary,
         post_call,
     };
@@ -354,6 +371,52 @@ fn prepare(
     })
 }
 
+fn first_detection_samples(audio: &Prepared) -> Option<Vec<f32>> {
+    audio
+        .segments
+        .iter()
+        .find(|(segment, _)| {
+            if segment.samples.len() < 1600 {
+                return false;
+            }
+            let sum_sq: f32 = segment.samples.iter().map(|sample| sample * sample).sum();
+            let rms = (sum_sq / segment.samples.len() as f32).sqrt();
+            let peak = segment.samples.iter().fold(0.0f32, |value, sample| value.max(sample.abs()));
+            !(rms < 0.005 && peak < 0.01)
+        })
+        .map(|(segment, _)| segment.samples.clone())
+}
+
+async fn detect_cohere_language(id: &str, request: &Request, audio: &Prepared) -> Result<String> {
+    let model = request
+        .detection_model
+        .clone()
+        .context("Cohere detect-once requires a Whisper detection model")?;
+    let samples = first_detection_samples(audio)
+        .context("No usable speech is available for Cohere language detection")?;
+    let mut detector = Batch::with_model_ref(
+        Control::Job(id.into()),
+        BatchModelRef {
+            provider: BatchProvider::Whisper,
+            model,
+        },
+    );
+    let result = detector
+        .detect_language(samples, Some("auto-single".into()))
+        .await;
+    detector.release().await;
+    let language = result
+        .with_context(|| {
+            "Cohere detect-once requires an installed Whisper model for language detection"
+        })?
+        .context("Whisper returned no detected language")?;
+    crate::cohere_engine::validate_asr_language(Some(language.as_str()))
+        .with_context(|| {
+            format!("Whisper detected language '{language}', which Cohere does not support")
+        })?
+        .context("Whisper returned no detected language")
+}
+
 async fn transcribe(
     id: &str,
     mut batch: Batch<impl BatchEngine>,
@@ -453,8 +516,15 @@ async fn run(id: &str, pool: &SqlitePool, mut request: Request) -> Result<()> {
         }).await??;
         let duration = audio.duration_seconds;
         let recording_start = audio.recording_start;
+        let language = if request.model_ref.provider == BatchProvider::Cohere
+            && LanguageRequest::parse(request.language.as_deref()).is_detect_once()
+        {
+            Some(detect_cohere_language(id, &request, &audio).await?)
+        } else {
+            request.language.clone()
+        };
         let batch = Batch::with_model_ref(Control::Job(id.into()), request.model_ref);
-        let segments = transcribe(id, batch, request.language, request.vocabulary, audio).await?;
+        let segments = transcribe(id, batch, language, request.vocabulary, audio).await?;
         publish(
             id,
             pool,

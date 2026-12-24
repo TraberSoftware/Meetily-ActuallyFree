@@ -15,6 +15,7 @@ let pendingReply: Promise<void> | undefined;
 let admissionError: string | undefined;
 let selectedLanguage: string | null = null;
 let whisperModels: Array<{ name: string; status: string }> = [];
+let cohereModels: Array<{ name: string; status: string }> = [];
 let sequence = 0;
 const admitted = () => calls.filter(([name]) => name === 'start_retranscription_command');
 function row(meetingId: string, options: Partial<RetranscriptionJob> = {}): RetranscriptionJob {
@@ -65,6 +66,7 @@ mock.module('@tauri-apps/api/core', () => ({ invoke: async (name: string, args: 
   if (name === 'api_get_post_call_transcript_config') return pendingConfig ?? { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v2' };
   if (name === 'parakeet_get_available_models') return [{ name: 'parakeet-tdt-0.6b-v2', status: 'Available' }];
   if (name === 'whisper_get_available_models') return whisperModels;
+  if (name === 'cohere_get_available_models') return cohereModels;
 } }));
 mock.module('@/hooks/useDiarizationEngine', () => ({ useDiarizationEngine: () => ({ engine: 'nemotron', isNemotron: true }) }));
 mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedLanguage, transcriptModelConfig: {} }) }));
@@ -120,7 +122,7 @@ const control = (name: string) => root.root.findAllByType('button').find(node =>
 beforeEach(() => {
   storage.clear(); calls.length = 0; refreshA.mockClear(); refreshB.mockClear(); completeA.mockClear(); completeB.mockClear();
   snapshot = empty(); pendingRead = undefined; admissionError = undefined; sequence = 0;
-  pendingConfig = undefined; pendingReply = undefined; selectedLanguage = null; whisperModels = [];
+  pendingConfig = undefined; pendingReply = undefined; selectedLanguage = null; whisperModels = []; cohereModels = [];
 });
 afterEach(async () => { await act(async () => root?.unmount()); events.clear(); });
 
@@ -149,6 +151,16 @@ test('post-call sends auto-single to Whisper', async () => {
   await act(async () => button('Auto-detect & continue').props.onClick());
   expect(admitted()).toHaveLength(1);
   expect(admitted()[0][1]).toMatchObject({ language: 'auto-single', model: 'fixture', provider: 'whisper' });
+});
+
+test('post-call sends auto-single to Cohere', async () => {
+  selectedLanguage = 'auto-single';
+  pendingConfig = Promise.resolve({ provider: 'cohere-local', model: 'cohere-fixture' });
+  cohereModels = [{ name: 'cohere-fixture', status: 'Available' }];
+  await act(async () => { root = create(<App />); });
+  await act(async () => button('Auto-detect & continue').props.onClick());
+  expect(admitted()).toHaveLength(1);
+  expect(admitted()[0][1]).toMatchObject({ language: 'auto-single', model: 'cohere-fixture', provider: 'cohere-local' });
 });
 
 test('post-call keeps auto language null for Whisper', async () => {

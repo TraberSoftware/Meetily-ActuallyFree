@@ -200,6 +200,49 @@ async fn detect_once_language_is_reused_for_every_segment_in_a_job() {
 }
 
 #[tokio::test]
+async fn batch_detection_is_single_and_does_not_run_inference() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let _test = LIVE_TEST.lock().await;
+    let id = "controlled-detect-only";
+    QUEUE
+        .add(id.into(), id.into(), id.into(), Kind::Manual)
+        .unwrap();
+    QUEUE.turn(id).await.unwrap();
+
+    let detections = Arc::new(AtomicUsize::new(0));
+    let languages = Arc::new(Mutex::new(Vec::new()));
+    let engine_detections = detections.clone();
+    let engine_languages = languages.clone();
+    let mut batch = Batch::with_loader(Control::Job(id.into()), move || {
+        Ok(DetectOnceEngine {
+            detections: engine_detections.clone(),
+            languages: engine_languages.clone(),
+        })
+    });
+
+    let first = batch
+        .detect_language(vec![0.1; 3200], Some("auto-single".into()))
+        .await
+        .unwrap();
+    let second = batch
+        .detect_language(vec![0.2; 3200], Some("auto-single".into()))
+        .await
+        .unwrap();
+    assert_eq!(first.as_deref(), Some("ja"));
+    assert_eq!(second.as_deref(), Some("ja"));
+    assert_eq!(detections.load(Ordering::SeqCst), 1);
+    assert!(languages.lock().unwrap().is_empty());
+
+    batch.release().await;
+    QUEUE.finish(id, Ok(()));
+    QUEUE.control(id, Action::Dismiss).unwrap();
+}
+
+#[tokio::test]
 async fn retranscription_queue_real_segment_loop_releases_for_live_and_continues_at_the_next_sample(
 ) {
     use super::super::common::acquire_engine_lifecycle_lock;

@@ -99,14 +99,14 @@ export function RetranscribeDialog({
   const isCohereModel = selectedModelDetails?.provider === 'cohere-local';
   const cohereLanguages = new Set(['en', 'zh', 'de', 'es', 'ko', 'fr', 'ja', 'pt', 'pl', 'nl', 'ar', 'it', 'vi', 'el']);
   const languageOptions = isCohereModel
-    ? LANGUAGES.filter((lang) => lang.code === 'auto' || cohereLanguages.has(lang.code))
+    ? LANGUAGES.filter((lang) => lang.code === 'auto' || lang.code === 'auto-single' || cohereLanguages.has(lang.code))
     : LANGUAGES;
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
       setSelectedLang('auto');
     }
-    if (isCohereModel && selectedLang !== 'auto' && !cohereLanguages.has(selectedLang)) {
+    if (isCohereModel && selectedLang !== 'auto' && selectedLang !== 'auto-single' && !cohereLanguages.has(selectedLang)) {
       setSelectedLang('auto');
     }
   }, [isParakeetModel, isCohereModel, selectedLang]);

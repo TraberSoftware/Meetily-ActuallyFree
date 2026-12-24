@@ -135,9 +135,19 @@ pub fn validate_language(language: Option<&str>) -> Result<Option<String>> {
     ];
     match language.map(str::trim).filter(|value| !value.is_empty()) {
         None | Some("auto") => Ok(None),
+        Some("auto-single") => Ok(Some("auto-single".to_string())),
         Some(value) if SUPPORTED.contains(&value) => Ok(Some(value.to_string())),
         Some(value) => bail!("Cohere Transcribe 2 does not support language '{value}'"),
     }
+}
+
+/// Validate the language sent to Cohere ASR. Detect-once is an admission mode,
+/// not an ASR language: the job must resolve it to an explicit code first.
+pub fn validate_asr_language(language: Option<&str>) -> Result<Option<String>> {
+    if language.map(str::trim) == Some("auto-single") {
+        bail!("Cohere detect-once language must be resolved before transcription");
+    }
+    validate_language(language)
 }
 
 fn file_sha256(path: &Path, cancel: Option<&BatchCancelToken>) -> Result<String> {
@@ -709,7 +719,7 @@ impl CohereEngine {
         if vocabulary.is_some_and(|value| !value.trim().is_empty()) {
             bail!("Cohere Transcribe 2 does not support custom vocabulary");
         }
-        let language = validate_language(language.as_deref())?;
+        let language = validate_asr_language(language.as_deref())?;
         let client = {
             let mut state = self.lock();
             if !state.accepting {
@@ -789,8 +799,10 @@ mod tests {
             .iter()
             .all(|spec| spec.url.contains("/resolve/") && spec.sha256.len() == 64));
         assert_eq!(validate_language(Some("auto")).unwrap(), None);
+        assert_eq!(validate_language(Some("auto-single")).unwrap(), Some("auto-single".into()));
         assert_eq!(validate_language(Some("en")).unwrap(), Some("en".into()));
-        assert!(validate_language(Some("auto-translate")).is_err());
+        assert!(validate_asr_language(Some("auto-single")).is_err());
+        assert!(validate_asr_language(Some("auto-translate")).is_err());
         assert!(validate_language(Some("xx")).is_err());
     }
 

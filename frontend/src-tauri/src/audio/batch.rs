@@ -392,6 +392,20 @@ impl<E: BatchEngine> Batch<E> {
         }
     }
 
+    fn cancellation_watcher(&self, cancel: &BatchCancelToken) -> tokio::task::JoinHandle<()> {
+        let watch_control = self.control.clone();
+        let watch_cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                if watch_control.interrupted() {
+                    watch_cancel.cancel();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+    }
+
     pub async fn transcribe(
         &mut self,
         samples: Vec<f32>,
@@ -404,17 +418,7 @@ impl<E: BatchEngine> Batch<E> {
         let vocabulary = vocabulary.map(str::to_owned);
         let language_session = self.language_session.clone();
         let cancel = BatchCancelToken::new();
-        let watch_control = self.control.clone();
-        let watch_cancel = cancel.clone();
-        let watcher = tokio::spawn(async move {
-            loop {
-                if watch_control.interrupted() {
-                    watch_cancel.cancel();
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        });
+        let watcher = self.cancellation_watcher(&cancel);
         let joined = tokio::task::spawn_blocking(move || {
             let result = Handle::current().block_on(async {
                 let language = {
@@ -436,6 +440,44 @@ impl<E: BatchEngine> Batch<E> {
         watcher.abort();
         let _ = watcher.await;
         let (lease, engine, result) = joined?;
+        self.resident = Some((lease, engine));
+        if result.is_err() {
+            self.release().await;
+        }
+        cleanup.disarm();
+        result
+    }
+
+    /// Resolve a language without running transcription inference.
+    pub async fn detect_language(
+        &mut self,
+        samples: Vec<f32>,
+        language: Option<String>,
+    ) -> Result<Option<String>> {
+        self.checkpoint().await?;
+        let (lease, engine) = self.resident.take().expect("checkpoint loaded model");
+        let mut cleanup = CleanupGuard(Some(engine.cleanup_handle()));
+        let language_session = self.language_session.clone();
+        let cancel = BatchCancelToken::new();
+        let watcher = self.cancellation_watcher(&cancel);
+        let joined = tokio::task::spawn_blocking(move || {
+            let result = Handle::current().block_on(async {
+                let mut session = language_session.lock().await;
+                engine.resolve_language(&samples, language, &mut session).await
+            });
+            (lease, engine, result)
+        })
+        .await;
+        watcher.abort();
+        let _ = watcher.await;
+        let (lease, engine, result) = joined?;
+        // Whisper detection is synchronous. Observe cancellation when it
+        // returns instead of releasing the lease while native work is alive.
+        let result = if cancel.is_cancelled() {
+            Err(anyhow!("Language detection cancelled"))
+        } else {
+            result
+        };
         self.resident = Some((lease, engine));
         if result.is_err() {
             self.release().await;

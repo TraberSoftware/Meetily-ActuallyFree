@@ -8,7 +8,9 @@ import { translate } from '../../src/i18n'
 const file = { path: 'fixture/周会.wav', filename: '周会.wav', format: 'wav', size_bytes: 100, duration_seconds: 83 }
 const whisper = 'small:test'
 const parakeet = 'parakeet-tdt-0.6b-v3-int8'
+const cohere = 'cohere-test'
 const config = { selectedLanguage: 'fr', transcriptModelConfig: { provider: 'localWhisper', model: whisper } }
+let postCallConfig = { provider: 'whisper', model: whisper }
 const meetingId = 'fixture-1'
 const meetingFolderPath = 'fixture/meeting'
 const storedTerms = '保留 {name} $&'
@@ -16,10 +18,11 @@ const result = { meeting_id: meetingId, segments_count: 7, duration_seconds: 83,
 const detail = 'Native: {detail} $& 文件'
 const invoke = mock(async (command: string, _args?: Record<string, unknown>) => {
   switch (command) {
-    case 'api_get_post_call_transcript_config': return { provider: 'whisper', model: whisper }
+    case 'api_get_post_call_transcript_config': return postCallConfig
     case 'api_get_vocabulary': return { meeting: storedTerms, global: '' }
     case 'whisper_get_available_models': return [{ name: whisper, size_mb: 150, status: 'Available' }]
     case 'parakeet_get_available_models': return [{ name: parakeet, size_mb: 670, status: 'Available' }]
+    case 'cohere_get_available_models': return [{ name: cohere, size_mb: 100, status: 'Available' }]
     case 'api_save_meeting_summary_language': return { language: 'es', storage: 'metadata' }
     case 'select_and_validate_audio_command':
     case 'validate_audio_file_command': return file
@@ -69,6 +72,9 @@ const { RetranscribeDialog } = await import('../../src/components/MeetingDetails
 
 beforeEach(() => {
   handlers.clear()
+  postCallConfig = { provider: 'whisper', model: whisper }
+  config.selectedLanguage = 'fr'
+  config.transcriptModelConfig = { provider: 'localWhisper', model: whisper }
   for (const fn of [invoke, listen, remove, router.push, sidebar.refetchMeetings, close, done, success, error, warning, info, enqueue]) {
     fn.mockClear()
   }
@@ -244,6 +250,19 @@ test('manual retranscription sends auto-single for detect-once transcription', a
   expect(enqueue.mock.calls).toHaveLength(1)
   expect(enqueue.mock.calls[0][1]).toMatchObject({
     meetingFolderPath, language: 'auto-single', model: whisper, provider: 'whisper',
+  })
+})
+
+test('Cohere retranscription preserves auto-single and omits Whisper vocabulary', async () => {
+  config.selectedLanguage = 'auto-single'
+  config.transcriptModelConfig = { provider: 'cohere-local', model: cohere }
+  postCallConfig = { provider: 'cohere-local', model: cohere }
+  const { root, button } = await showRetranscription()
+  expect(selects(root)[0].value).toBe('auto-single')
+  await act(async () => button('Add to queue').props.onClick())
+  expect(enqueue.mock.calls).toHaveLength(1)
+  expect(enqueue.mock.calls[0][1]).toMatchObject({
+    meetingFolderPath, language: 'auto-single', model: cohere, provider: 'cohere-local', vocabularyTerms: null,
   })
 })
 

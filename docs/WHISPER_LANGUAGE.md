@@ -24,7 +24,8 @@ an absent config defaults to Parakeet as in native `audio/transcription/engine.r
 Whisper startup retries a failed sync before loading the model; failure
 prevents capture. Parakeet startup does not depend on this IPC.
 `PostCallProcessingWorker` continues to
-pass the selected language to Whisper and no language to Parakeet.
+pass the selected language to Whisper and supported Cohere requests, and no
+language to Parakeet.
 
 For `auto` and `auto-translate`, the native worker continues to consult the
 preference per chunk. For `auto-single`, the worker snapshots the preference at
@@ -39,6 +40,16 @@ back to per-chunk auto: live emits a warning and skips the failed chunk, while a
 later chunk may retry; import and queued jobs fail instead. The direct
 single-buffer command uses a local session, and the legacy parallel processor
 explicitly rejects this mode.
+
+Cohere Transcribe 2 is post-call only and cannot report its own detected
+language. For Cohere `auto-single`, the job first runs a temporary Whisper
+detection batch on the first eligible prepared speech segment, releases it, and
+validates the result against Cohere's 14 supported languages. The explicit code
+is then used for every Cohere segment, including after pauses or model reloads.
+Parakeet is not a detector and is never a fallback. Missing Whisper models,
+detection failures, unresolved `auto-single`, and unsupported detected codes fail
+the job instead of silently returning to per-segment auto. No auxiliary Cohere
+LANGID model is required.
 
 The UI and setter lock through startup, recording, pause, stopping, processing
 and saving, even if the recording flag clears before the last chunk. This is a

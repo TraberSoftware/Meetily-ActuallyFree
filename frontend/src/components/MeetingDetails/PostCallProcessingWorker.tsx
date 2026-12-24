@@ -16,8 +16,9 @@ import { isVisibleParakeetModel } from '@/lib/parakeet';
 const COHERE_LANGUAGES = new Set(['en', 'zh', 'de', 'es', 'ko', 'fr', 'ja', 'pt', 'pl', 'nl', 'ar', 'it', 'vi', 'el']);
 
 function cohereLanguage(language: string | null): string | null {
-  if (!language || language === 'auto' || !COHERE_LANGUAGES.has(language)) return null;
-  return language;
+  if (!language || language === 'auto') return null;
+  if (language === 'auto-single') return language;
+  return COHERE_LANGUAGES.has(language) ? language : null;
 }
 
 interface ModelChoice {

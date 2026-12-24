@@ -18,6 +18,8 @@ On Windows, `HelperClient::start()` passes `CREATE_NO_WINDOW` (`0x08000000`) whe
 
 The parent writes a unique private little-endian f32, 16 kHz mono PCM file, closes it before sending the request, and retains it until the matching response or helper reap. The helper only reads that file. Cancellation kills and waits for the helper before temporary files are removed. A late response cannot be published after cancellation.
 
+Cohere Transcribe 2 cannot report its own detected language. For `auto-single`, the post-call job first uses an installed Whisper model for one detection on the first eligible prepared speech segment, then releases that detector before loading Cohere. Parakeet is not a language detector and is never used as a fallback. The detected code must be one of Cohere's 14 supported languages; unresolved `auto-single`, detection failure, or an unsupported detected code fails the job rather than silently returning to per-segment auto. The explicit code is then reused for every Cohere segment, including after pauses or model reloads. No auxiliary Cohere LANGID artifact is required.
+
 ## Model artifacts
 
 The catalog uses commit-pinned Hugging Face URLs and exact sizes and SHA-256 values:
@@ -38,6 +40,7 @@ Apache-2.0 terms, Cohere/Cohere Labs attribution, transcribe.cpp's MIT notice, a
 - The parent adds the segment start exactly once when validating transient word intervals. It never infers `capture_source` or speaker identity from Cohere output.
 - Cohere does not provide speaker diarization, custom vocabulary, translation, or native streaming. Saved text uses verbatim mode. Unsupported languages and vocabulary are rejected before preference writes. Partial, aborted, truncated, or repeated output is discarded.
 - Live and import provider selection reject `cohere-local`; `speakers_only` remains ASR-free.
+- Cohere detect-once uses a temporary Whisper detection batch before the Cohere batch. Detection and transcription use the same job lease and cancellation/cleanup paths; the detected explicit language remains with the job across subsequent model reloads.
 
 ## Interfaces
 
@@ -107,6 +110,13 @@ A Rust/frontend change requires the full universal Windows build, not `-PackageO
 - TypeScript checking and the Next production build passed. The isolated frontend run passed 89/91 files; `tests/post-call-jobs.test.tsx` passed all 19 tests. The two remaining i18n date-format failures were reproduced on an unchanged `HEAD` archive and are baseline issues, not regressions from this change.
 - The ARM64 DMG was built and verified at `frontend/dist/Meetily-ActuallyFree-0.2.26-arm64.dmg` (SHA-256 `9cc92ef6aaa344d5045963fada38e79b452a31e87765e1c2aed93c1121442e1c`). The packaged app passed codesign verification and `--audio-capture-status` launch. The packaged Cohere helper also completed load, transcription, word timestamps, and shutdown on Metal.
 - Windows helper variant build/install/verifier changes are present but have not been built or qualified on Windows.
+
+## Detect-once verification (2026-12-24)
+
+- `cargo check -p meetily` and native test-target compilation passed after the branch merges.
+- Focused tests passed for detection-only batch reuse, detect-once segment reuse, Cohere language validation, and the existing controlled queue regression.
+- Frontend post-call tests passed 23/23 and import/retranscription tests passed 10/10, including Cohere `auto-single` forwarding.
+- No real Whisper/Cohere model or audio accuracy test was run; real detection quality and hardware behavior remain unqualified.
 
 ## Remaining limits
 
