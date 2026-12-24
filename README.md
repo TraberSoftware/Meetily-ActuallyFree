@@ -4,6 +4,8 @@
 
 [Project website](https://tylerbuza.github.io/Meetily-ActuallyFree/) · [Release notes](https://github.com/TylerBuza/Meetily-ActuallyFree/releases) · [Report an issue](https://github.com/TylerBuza/Meetily-ActuallyFree/issues)
 
+**Current fork version:** `0.2.27-t` — see [fork versioning](docs/VERSIONING.md).
+
 ## Download
 
 | Platform | Download | Choose this file |

@@ -16,6 +16,8 @@ changing that subsystem.
 - Distinguish implemented, tested, installed locally, and published. A local build
   or installer is not a GitHub release. Check the latest published version before
   choosing a release number; do not increment it for every development rebuild.
+  For this fork, use the `-t` semver prerelease suffix and keep Cargo, npm, Tauri,
+  and `Cargo.lock` versions synchronized; see [Versioning](docs/VERSIONING.md).
 - Do not infer identity from a model's speaker number. Preserve microphone/source
   provenance and transcript text/timestamps when changing speaker labels.
 - Keep capture nonblocking. Heavy inference belongs on a worker; queues, model

@@ -778,6 +778,9 @@ or with standalone TypeScript checking. When using pnpm in this environment,
 | [NEMOTRON_NATIVE_ACTIVATION.md](NEMOTRON_NATIVE_ACTIVATION.md) | Native download/activation lifetime regression and verification. |
 | [UPSTREAM_0_4_1_PORTS.md](UPSTREAM_0_4_1_PORTS.md) | Selective upstream integration decisions. |
 
+Fork versioning, including the `-t` semver prerelease suffix and synchronized
+manifest requirements, is defined in [Versioning](VERSIONING.md).
+
 The public release documented in README is distinct from a local candidate.
 Development labels 0.2.18–0.2.20 in historical notes were consolidated into the
 0.2.17 candidate after checking GitHub's published 0.2.16. Re-check the actual

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### v0.2.27-t
+
+- Set the fork version to `0.2.27-t` and document the `-t` semver prerelease
+  convention for distinguishing this fork from the original project.
+
 ### v0.2.26 candidate
 
 - Refresh the desktop UI and improve transcript navigation and live scrolling.
