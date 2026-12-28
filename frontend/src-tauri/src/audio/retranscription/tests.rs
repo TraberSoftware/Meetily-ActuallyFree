@@ -1,7 +1,78 @@
 use super::*;
 use crate::audio::batch::BatchTranscript;
 use crate::audio::{common::create_transcript_segments, constants::AUDIO_EXTENSIONS};
-use crate::whisper_engine::LanguageSession;
+use crate::whisper_engine::{LanguageSession, ModelInfo, ModelStatus};
+
+fn whisper_model(name: &str, status: ModelStatus) -> ModelInfo {
+    ModelInfo {
+        name: name.into(),
+        path: std::path::PathBuf::new(),
+        size_mb: 1,
+        accuracy: String::new(),
+        speed: String::new(),
+        status,
+        description: String::new(),
+    }
+}
+
+#[test]
+fn cohere_detection_uses_the_full_whisper_priority_order() {
+    let mut models = [
+        "small",
+        "medium",
+        "large-v3",
+        "large-v3-turbo-q5_0",
+        "large-v3-turbo",
+        "large-v3-q5_0",
+    ]
+    .into_iter()
+    .map(|name| whisper_model(name, ModelStatus::Available))
+    .collect::<Vec<_>>();
+
+    for expected in [
+        "large-v3-q5_0",
+        "large-v3-turbo",
+        "large-v3-turbo-q5_0",
+        "large-v3",
+        "medium",
+        "small",
+    ] {
+        assert_eq!(preferred_cohere_detection_model(&models).as_deref(), Some(expected));
+        models.retain(|model| model.name != expected);
+    }
+    assert_eq!(preferred_cohere_detection_model(&models), None);
+}
+
+#[test]
+fn cohere_detection_skips_unavailable_variants_in_priority_order() {
+    let models = vec![
+        whisper_model("large-v3-q5_0", ModelStatus::Missing),
+        whisper_model("large-v3-turbo", ModelStatus::Downloading { progress: 50 }),
+        whisper_model("large-v3-turbo-q5_0", ModelStatus::Corrupted {
+            file_size: 10,
+            expected_min_size: 100,
+        }),
+        whisper_model("large-v3", ModelStatus::Available),
+        whisper_model("medium", ModelStatus::Available),
+    ];
+
+    assert_eq!(
+        preferred_cohere_detection_model(&models).as_deref(),
+        Some("large-v3")
+    );
+}
+
+#[test]
+fn cohere_detection_does_not_use_unrelated_or_missing_models() {
+    let models = vec![
+        whisper_model("medium-q5_0", ModelStatus::Available),
+        whisper_model("tiny", ModelStatus::Available),
+        whisper_model("large-v3", ModelStatus::Missing),
+        whisper_model("small", ModelStatus::Missing),
+    ];
+
+    assert_eq!(preferred_cohere_detection_model(&models), None);
+}
 
 #[derive(Debug)]
 enum Call {

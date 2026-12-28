@@ -163,6 +163,25 @@ test('post-call sends auto-single to Cohere', async () => {
   expect(admitted()[0][1]).toMatchObject({ language: 'auto-single', model: 'cohere-fixture', provider: 'cohere-local' });
 });
 
+test('post-call Cohere defaults to Detect Once without a language', async () => {
+  selectedLanguage = null;
+  pendingConfig = Promise.resolve({ provider: 'cohere-local', model: 'cohere-fixture' });
+  cohereModels = [{ name: 'cohere-fixture', status: 'Available' }];
+  await act(async () => { root = create(<App />); });
+  await act(async () => button('Auto-detect & continue').props.onClick());
+  expect(admitted()).toHaveLength(1);
+  expect(admitted()[0][1]).toMatchObject({ language: 'auto-single', model: 'cohere-fixture', provider: 'cohere-local' });
+});
+
+test('post-call Cohere rejects automatic translation', async () => {
+  selectedLanguage = 'auto-translate';
+  pendingConfig = Promise.resolve({ provider: 'cohere-local', model: 'cohere-fixture' });
+  cohereModels = [{ name: 'cohere-fixture', status: 'Available' }];
+  await act(async () => { root = create(<App />); });
+  await act(async () => button('Auto-detect & continue').props.onClick());
+  expect(admitted()).toHaveLength(0);
+});
+
 test('post-call keeps auto language null for Whisper', async () => {
   selectedLanguage = 'auto';
   pendingConfig = Promise.resolve({ provider: 'whisper', model: 'fixture' });

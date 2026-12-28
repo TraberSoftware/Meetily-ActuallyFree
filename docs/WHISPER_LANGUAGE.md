@@ -44,12 +44,16 @@ explicitly rejects this mode.
 Cohere Transcribe 2 is post-call only and cannot report its own detected
 language. For Cohere `auto-single`, the job first runs a temporary Whisper
 detection batch on the first eligible prepared speech segment, releases it, and
-validates the result against Cohere's 14 supported languages. The explicit code
-is then used for every Cohere segment, including after pauses or model reloads.
-Parakeet is not a detector and is never a fallback. Missing Whisper models,
-detection failures, unresolved `auto-single`, and unsupported detected codes fail
-the job instead of silently returning to per-segment auto. No auxiliary Cohere
-LANGID model is required.
+validates the result against Cohere's 14 supported languages. Unset language and
+the existing UI `auto` value normalize to `auto-single` for Cohere; automatic
+translation is rejected. The detector is selected independently of the
+live/post-call Whisper preference using this priority: `large-v3-q5_0`,
+`large-v3-turbo`, `large-v3-turbo-q5_0`, `large-v3`, `medium`, then `small`.
+Other Whisper models are not implicit detector fallbacks. Parakeet is not a
+detector and is never a fallback. If no supported model is available, or
+detection fails, the job fails instead of silently returning to per-segment
+auto. Unresolved auto modes and unsupported detected codes also fail the job.
+No auxiliary Cohere LANGID model is required.
 
 The UI and setter lock through startup, recording, pause, stopping, processing
 and saving, even if the recording flag clears before the last chunk. This is a

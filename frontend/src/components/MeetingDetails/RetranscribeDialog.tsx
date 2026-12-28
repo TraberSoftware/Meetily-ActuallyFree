@@ -99,15 +99,15 @@ export function RetranscribeDialog({
   const isCohereModel = selectedModelDetails?.provider === 'cohere-local';
   const cohereLanguages = new Set(['en', 'zh', 'de', 'es', 'ko', 'fr', 'ja', 'pt', 'pl', 'nl', 'ar', 'it', 'vi', 'el']);
   const languageOptions = isCohereModel
-    ? LANGUAGES.filter((lang) => lang.code === 'auto' || lang.code === 'auto-single' || cohereLanguages.has(lang.code))
+    ? LANGUAGES.filter((lang) => lang.code === 'auto-single' || cohereLanguages.has(lang.code))
     : LANGUAGES;
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
       setSelectedLang('auto');
     }
-    if (isCohereModel && selectedLang !== 'auto' && selectedLang !== 'auto-single' && !cohereLanguages.has(selectedLang)) {
-      setSelectedLang('auto');
+    if (isCohereModel && selectedLang !== 'auto-single' && !cohereLanguages.has(selectedLang)) {
+      setSelectedLang('auto-single');
     }
   }, [isParakeetModel, isCohereModel, selectedLang]);
 
@@ -154,7 +154,16 @@ export function RetranscribeDialog({
     setError(null);
 
     try {
-      const languageToSend = isParakeetModel ? null : selectedLang === 'auto' ? null : selectedLang;
+      if (isCohereModel && selectedLang === 'auto-translate') {
+        throw new Error('Cohere Transcribe 2 does not support automatic translation.');
+      }
+      const languageToSend = isParakeetModel
+        ? null
+        : isCohereModel && selectedLang === 'auto'
+          ? 'auto-single'
+          : selectedLang === 'auto'
+            ? null
+            : selectedLang;
       await jobs.enqueue(meetingId, {
         meetingFolderPath,
         language: languageToSend,

@@ -134,8 +134,12 @@ pub fn validate_language(language: Option<&str>) -> Result<Option<String>> {
         "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
     ];
     match language.map(str::trim).filter(|value| !value.is_empty()) {
-        None | Some("auto") => Ok(None),
-        Some("auto-single") => Ok(Some("auto-single".to_string())),
+        // Cohere has no per-chunk auto mode. Preserve the existing UI's unset
+        // and original-language-auto values as Detect Once for compatibility.
+        None | Some("auto") | Some("auto-single") => Ok(Some("auto-single".to_string())),
+        Some("auto-translate") => {
+            bail!("Cohere Transcribe 2 does not support automatic translation")
+        }
         Some(value) if SUPPORTED.contains(&value) => Ok(Some(value.to_string())),
         Some(value) => bail!("Cohere Transcribe 2 does not support language '{value}'"),
     }
@@ -144,10 +148,21 @@ pub fn validate_language(language: Option<&str>) -> Result<Option<String>> {
 /// Validate the language sent to Cohere ASR. Detect-once is an admission mode,
 /// not an ASR language: the job must resolve it to an explicit code first.
 pub fn validate_asr_language(language: Option<&str>) -> Result<Option<String>> {
-    if language.map(str::trim) == Some("auto-single") {
-        bail!("Cohere detect-once language must be resolved before transcription");
+    match language.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("auto") | Some("auto-single") | Some("auto-translate") => {
+            bail!("Cohere detect-once language must be resolved before transcription")
+        }
+        Some(value) => validate_language(Some(value)),
     }
-    validate_language(language)
+}
+
+/// Cohere-only request normalization; Whisper's global language parser keeps
+/// its independent per-chunk auto and translation behavior.
+pub fn is_detect_once_request(language: Option<&str>) -> bool {
+    matches!(
+        language.map(str::trim).filter(|value| !value.is_empty()),
+        None | Some("auto") | Some("auto-single")
+    )
 }
 
 fn file_sha256(path: &Path, cancel: Option<&BatchCancelToken>) -> Result<String> {
@@ -798,12 +813,22 @@ mod tests {
         assert!(COHERE_MODELS
             .iter()
             .all(|spec| spec.url.contains("/resolve/") && spec.sha256.len() == 64));
-        assert_eq!(validate_language(Some("auto")).unwrap(), None);
+        assert_eq!(validate_language(None).unwrap(), Some("auto-single".into()));
+        assert_eq!(validate_language(Some("auto")).unwrap(), Some("auto-single".into()));
         assert_eq!(validate_language(Some("auto-single")).unwrap(), Some("auto-single".into()));
         assert_eq!(validate_language(Some("en")).unwrap(), Some("en".into()));
+        assert!(validate_language(Some("auto-translate")).is_err());
+        assert!(validate_asr_language(None).is_err());
+        assert!(validate_asr_language(Some("auto")).is_err());
         assert!(validate_asr_language(Some("auto-single")).is_err());
         assert!(validate_asr_language(Some("auto-translate")).is_err());
+        assert_eq!(validate_asr_language(Some("en")).unwrap(), Some("en".into()));
         assert!(validate_language(Some("xx")).is_err());
+        assert!(is_detect_once_request(None));
+        assert!(is_detect_once_request(Some("auto")));
+        assert!(is_detect_once_request(Some("auto-single")));
+        assert!(!is_detect_once_request(Some("auto-translate")));
+        assert!(!is_detect_once_request(Some("en")));
     }
 
     #[test]

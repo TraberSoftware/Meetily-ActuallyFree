@@ -15,10 +15,13 @@ import { isVisibleParakeetModel } from '@/lib/parakeet';
 
 const COHERE_LANGUAGES = new Set(['en', 'zh', 'de', 'es', 'ko', 'fr', 'ja', 'pt', 'pl', 'nl', 'ar', 'it', 'vi', 'el']);
 
-function cohereLanguage(language: string | null): string | null {
-  if (!language || language === 'auto') return null;
-  if (language === 'auto-single') return language;
-  return COHERE_LANGUAGES.has(language) ? language : null;
+function cohereLanguage(language: string | null): string {
+  if (!language || language === 'auto' || language === 'auto-single') return 'auto-single';
+  if (language === 'auto-translate') {
+    throw new Error('Cohere Transcribe 2 does not support automatic translation.');
+  }
+  if (COHERE_LANGUAGES.has(language)) return language;
+  throw new Error(`Cohere Transcribe 2 does not support language '${language}'.`);
 }
 
 interface ModelChoice {

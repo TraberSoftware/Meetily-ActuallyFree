@@ -14,7 +14,6 @@ use super::vad::{get_speech_chunks_checked, SpeechSegment};
 use crate::api::TranscriptSegment;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::state::AppState;
-use crate::whisper_engine::LanguageRequest;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
@@ -42,6 +41,17 @@ pub(crate) static PUBLICATION: Mutex<()> = Mutex::const_new(());
 
 // Bridge ordinary pauses in conversation, just as in the import pipeline.
 const VAD_REDEMPTION_TIME_MS: u32 = 2000;
+
+// Cohere cannot detect its own language. Use the same Whisper variation
+// priority as the model picker, preferring compressed and smaller detectors.
+const COHERE_DETECTION_MODEL_PRIORITY: [&str; 6] = [
+    "large-v3-q5_0",
+    "large-v3-turbo",
+    crate::optional_models::WHISPER_MODEL,
+    "large-v3",
+    "medium",
+    "small",
+];
 
 pub(crate) fn start_notifications<R: Runtime>(app: AppHandle<R>) {
     let mut changed = QUEUE.subscribe();
@@ -108,13 +118,16 @@ pub async fn start_retranscription_command<R: Runtime>(
     post_call: Option<PostCall>,
 ) -> Result<RetranscriptionStarted, String> {
     let provider = provider.as_deref().unwrap_or("whisper");
-    if provider == "cohere-local" {
-        crate::cohere_engine::validate_language(language.as_deref())
+    let language = if provider == "cohere-local" {
+        let normalized = crate::cohere_engine::validate_language(language.as_deref())
             .map_err(|error| error.to_string())?;
         if vocabulary_terms.as_deref().is_some_and(|terms| !terms.trim().is_empty()) {
             return Err("Cohere Transcribe 2 does not support custom vocabulary.".into());
         }
-    }
+        normalized
+    } else {
+        language
+    };
     if let Some(pass) = &post_call {
         if !matches!(pass.engine.as_str(), "pyannote" | "nemotron")
             || pass
@@ -149,11 +162,11 @@ pub async fn start_retranscription_command<R: Runtime>(
     let model_ref = BatchModelRef::from_provider(provider, model)
         .map_err(|error| error.to_string())?;
     let detection_model = if model_ref.provider == BatchProvider::Cohere
-        && LanguageRequest::parse(language.as_deref()).is_detect_once()
+        && crate::cohere_engine::is_detect_once_request(language.as_deref())
         && !post_call.as_ref().is_some_and(|pass| pass.speakers_only)
     {
         Some(
-            super::import::get_configured_model(&app, "whisper")
+            select_cohere_detection_model()
                 .await
                 .map_err(|error| {
                     format!("Cohere detect-once requires Whisper for language detection: {error}")
@@ -387,6 +400,42 @@ fn first_detection_samples(audio: &Prepared) -> Option<Vec<f32>> {
         .map(|(segment, _)| segment.samples.clone())
 }
 
+fn preferred_cohere_detection_model(
+    models: &[crate::whisper_engine::ModelInfo],
+) -> Option<String> {
+    COHERE_DETECTION_MODEL_PRIORITY
+        .iter()
+        .find_map(|candidate| {
+            models
+                .iter()
+                .any(|model| {
+                    model.name.as_str() == *candidate
+                        && matches!(
+                            model.status,
+                            crate::whisper_engine::ModelStatus::Available
+                        )
+                })
+                .then(|| (*candidate).to_string())
+        })
+}
+
+async fn select_cohere_detection_model() -> Result<String> {
+    use crate::whisper_engine::commands::{whisper_init, WHISPER_ENGINE};
+
+    whisper_init().await.map_err(anyhow::Error::msg)?;
+    let engine = {
+        let guard = WHISPER_ENGINE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.as_ref().cloned()
+    }
+    .ok_or_else(|| anyhow::anyhow!("Whisper engine not initialized"))?;
+    let models = engine.discover_models().await?;
+    preferred_cohere_detection_model(&models).context(
+        "No supported Whisper model is installed for Cohere language detection",
+    )
+}
+
 async fn detect_cohere_language(id: &str, request: &Request, audio: &Prepared) -> Result<String> {
     let model = request
         .detection_model
@@ -517,7 +566,7 @@ async fn run(id: &str, pool: &SqlitePool, mut request: Request) -> Result<()> {
         let duration = audio.duration_seconds;
         let recording_start = audio.recording_start;
         let language = if request.model_ref.provider == BatchProvider::Cohere
-            && LanguageRequest::parse(request.language.as_deref()).is_detect_once()
+            && crate::cohere_engine::is_detect_once_request(request.language.as_deref())
         {
             Some(detect_cohere_language(id, &request, &audio).await?)
         } else {

@@ -266,6 +266,19 @@ test('Cohere retranscription preserves auto-single and omits Whisper vocabulary'
   })
 })
 
+test('Cohere retranscription defaults auto to Detect Once', async () => {
+  config.selectedLanguage = 'auto'
+  config.transcriptModelConfig = { provider: 'cohere-local', model: cohere }
+  postCallConfig = { provider: 'cohere-local', model: cohere }
+  const { root, button } = await showRetranscription()
+  expect(selects(root)[0].value).toBe('auto-single')
+  await act(async () => button('Add to queue').props.onClick())
+  expect(enqueue.mock.calls).toHaveLength(1)
+  expect(enqueue.mock.calls[0][1]).toMatchObject({
+    meetingFolderPath, language: 'auto-single', model: cohere, provider: 'cohere-local', vocabularyTerms: null,
+  })
+})
+
 test('a queue admission failure retains the native diagnostic across language changes', async () => {
   enqueue.mockRejectedValueOnce(detail)
   const { text, change, button } = await showRetranscription()
