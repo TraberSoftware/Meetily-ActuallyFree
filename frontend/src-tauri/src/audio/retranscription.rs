@@ -10,10 +10,12 @@ use super::batch::{Batch, BatchEngine, BatchProvider, BatchModelRef, BatchTransc
 use super::capture_source::{CaptureSource, RecordingAudio};
 use super::common::{create_transcript_segment, split_segment_at_silence, write_transcripts_json};
 use super::decoder::decode_checked;
+use super::language_detection::{collect_detection_samples, DetectionSource};
 use super::vad::{get_speech_chunks_checked, SpeechSegment};
 use crate::api::TranscriptSegment;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::state::AppState;
+use crate::whisper_engine::LanguageRequest;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
@@ -384,11 +386,11 @@ fn prepare(
     })
 }
 
-fn first_detection_samples(audio: &Prepared) -> Option<Vec<f32>> {
-    audio
+fn detection_samples(audio: &Prepared) -> Option<Vec<f32>> {
+    let segments = audio
         .segments
         .iter()
-        .find(|(segment, _)| {
+        .filter(|(segment, _)| {
             if segment.samples.len() < 1600 {
                 return false;
             }
@@ -397,7 +399,14 @@ fn first_detection_samples(audio: &Prepared) -> Option<Vec<f32>> {
             let peak = segment.samples.iter().fold(0.0f32, |value, sample| value.max(sample.abs()));
             !(rms < 0.005 && peak < 0.01)
         })
-        .map(|(segment, _)| segment.samples.clone())
+        .map(|(segment, source)| {
+            let source = (*source)
+                .map(DetectionSource::from)
+                .unwrap_or(DetectionSource::Mixed);
+            (source, segment.samples.as_slice())
+        })
+        .collect::<Vec<_>>();
+    collect_detection_samples(segments)
 }
 
 fn preferred_cohere_detection_model(
@@ -441,7 +450,7 @@ async fn detect_cohere_language(id: &str, request: &Request, audio: &Prepared) -
         .detection_model
         .clone()
         .context("Cohere detect-once requires a Whisper detection model")?;
-    let samples = first_detection_samples(audio)
+    let samples = detection_samples(audio)
         .context("No usable speech is available for Cohere language detection")?;
     let mut detector = Batch::with_model_ref(
         Control::Job(id.into()),
@@ -475,6 +484,23 @@ async fn transcribe(
 ) -> Result<Vec<TranscriptSegment>> {
     let mut transcripts = Vec::new();
     let total = audio.segments.len();
+
+    // Detect Once uses a bounded, detection-only aggregate. The explicit code
+    // is then reused by the existing per-segment transcription path.
+    let language = if LanguageRequest::parse(language.as_deref()).is_detect_once() {
+        if let Some(samples) = detection_samples(&audio) {
+            let detected = batch
+                .detect_language(samples, language.clone())
+                .await?
+                .context("Language detection returned no language")?;
+            Some(detected)
+        } else {
+            language
+        }
+    } else {
+        language
+    };
+
     QUEUE.progress(id, 25, "Loading transcription model…");
     for (i, (segment, capture_source)) in audio.segments.into_iter().enumerate() {
         // Completed samples are freed as the iterator advances. While parked,

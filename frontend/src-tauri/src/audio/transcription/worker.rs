@@ -10,6 +10,9 @@ use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
 use crate::audio::capture_source::CaptureSource;
+use crate::audio::language_detection::{
+    DetectionSource, DetectionWindow, DETECTION_MAX_SAMPLES,
+};
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::diarization::{live_nemotron, online, voice_profiles};
 use crate::diagnostics::{LiveEngine, LiveError, LivePhase, LiveWorker};
@@ -17,8 +20,10 @@ use crate::state::AppState;
 use crate::whisper_engine::{LanguageRequest, LanguageSession};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 // Sequence counter for transcript updates
@@ -31,6 +36,69 @@ static SPEECH_DETECTED_EMITTED: AtomicBool = AtomicBool::new(false);
 pub fn reset_speech_detected_flag() {
     SPEECH_DETECTED_EMITTED.store(false, Ordering::SeqCst);
     info!("🔍 SPEECH_DETECTED_EMITTED reset to: {}", SPEECH_DETECTED_EMITTED.load(Ordering::SeqCst));
+}
+
+const LIVE_DETECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const LIVE_PENDING_MAX_SAMPLES: usize = DETECTION_MAX_SAMPLES;
+
+/// Holds chunks until Detect Once has enough same-source speech to identify the
+/// language. The chunks remain untouched for normal transcription.
+struct LiveDetectionState {
+    window: DetectionWindow,
+    pending: VecDeque<AudioChunk>,
+    pending_samples: usize,
+}
+
+impl LiveDetectionState {
+    fn new() -> Self {
+        Self {
+            window: DetectionWindow::new(),
+            pending: VecDeque::new(),
+            pending_samples: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: AudioChunk) {
+        let source = CaptureSource::from_device(&chunk.device_type)
+            .map(DetectionSource::from)
+            .unwrap_or(DetectionSource::Mixed);
+        let samples = if chunk.sample_rate == 16_000 {
+            chunk.data.clone()
+        } else {
+            crate::audio::audio_processing::resample_audio(
+                &chunk.data,
+                chunk.sample_rate,
+                16_000,
+            )
+        };
+
+        if source != DetectionSource::Mixed
+            && !samples.is_empty()
+            && samples.iter().any(|sample| *sample != 0.0)
+        {
+            // If meeting audio arrives while microphone speech is being
+            // accumulated, prefer the meeting track for this detection.
+            if self.window.source() == Some(DetectionSource::Mic)
+                && source == DetectionSource::System
+            {
+                self.window.reset();
+            }
+            self.window.push(source, &samples);
+        }
+
+        self.pending_samples = self.pending_samples.saturating_add(samples.len());
+        self.pending.push_back(chunk);
+    }
+
+    fn should_flush(&self) -> bool {
+        self.window.is_ready() || self.pending_samples >= LIVE_PENDING_MAX_SAMPLES
+    }
+
+    fn drain(&mut self) -> VecDeque<AudioChunk> {
+        self.pending_samples = 0;
+        self.window.reset();
+        std::mem::take(&mut self.pending)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -74,6 +142,50 @@ async fn drive_workers(
     workers: Vec<impl std::future::Future<Output = ()>>,
 ) {
     tokio::join!(dispatch, futures_util::future::join_all(workers));
+}
+
+async fn flush_live_detection<R: Runtime>(
+    app: &AppHandle<R>,
+    engine: &TranscriptionEngine,
+    language_session: &Arc<tokio::sync::Mutex<LanguageSession>>,
+    state: &mut LiveDetectionState,
+    work_sender: &tokio::sync::mpsc::UnboundedSender<AudioChunk>,
+    detection_active: &mut bool,
+) -> Result<(), String> {
+    let result = if let (TranscriptionEngine::Whisper(whisper), Some(samples)) =
+        (engine, state.window.samples())
+    {
+        let mut session = language_session.lock().await;
+        whisper
+            .resolve_language(samples, Some("auto-single".into()), &mut session)
+            .await
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(None)
+    };
+
+    match result {
+        Ok(Some(_)) => {
+            *detection_active = false;
+        }
+        Ok(None) => {
+            // With no eligible samples, pending chunks are empty, silent, or
+            // mixed and are skipped by the existing worker path.
+        }
+        Err(error) => {
+            // Preserve the existing live retry behavior: the worker skips a
+            // failed chunk, and a later chunk may retry detection.
+            *detection_active = false;
+            let _ = app.emit("transcription-warning", error);
+        }
+    }
+
+    for chunk in state.drain() {
+        work_sender
+            .send(chunk)
+            .map_err(|_| "Failed to send chunk to workers".to_string())?;
+    }
+    Ok(())
 }
 
 /// Dispatch and transcribe on one owned task, separate from capture.
@@ -409,14 +521,82 @@ pub fn start_transcription_task<R: Runtime>(
             });
         }
 
+        let dispatch_engine = transcription_engine.clone();
+        let dispatch_language_preference = language_preference.clone();
+        let dispatch_language_session = language_session.clone();
         let dispatch = async {
             let mut receiver = transcription_receiver;
-            while let Some(chunk) = receiver.recv().await {
+            let detect_once = LanguageRequest::parse(
+                dispatch_language_preference.as_deref(),
+            )
+            .is_detect_once()
+                && matches!(&dispatch_engine, TranscriptionEngine::Whisper(_));
+            let mut detection_active = detect_once;
+            let mut detection = LiveDetectionState::new();
+
+            loop {
+                let next = if detection_active && !detection.pending.is_empty() {
+                    tokio::select! {
+                        chunk = receiver.recv() => chunk,
+                        _ = tokio::time::sleep(LIVE_DETECTION_IDLE_TIMEOUT) => {
+                            if let Err(error) = flush_live_detection(
+                                &app,
+                                &dispatch_engine,
+                                &dispatch_language_session,
+                                &mut detection,
+                                &work_sender,
+                                &mut detection_active,
+                            ).await {
+                                error!("{error}");
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    receiver.recv().await
+                };
+
+                let Some(chunk) = next else {
+                    break;
+                };
                 let queued = chunks_queued.fetch_add(1, Ordering::SeqCst) + 1;
                 info!("📥 Dispatching chunk {} to workers (total queued: {})", chunk.chunk_id, queued);
-                if work_sender.send(chunk).is_err() {
-                    error!("Failed to send chunk to workers");
-                    break;
+
+                if !detection_active {
+                    if work_sender.send(chunk).is_err() {
+                        error!("Failed to send chunk to workers");
+                        break;
+                    }
+                    continue;
+                }
+
+                detection.push(chunk);
+                if detection.should_flush() {
+                    if let Err(error) = flush_live_detection(
+                        &app,
+                        &dispatch_engine,
+                        &dispatch_language_session,
+                        &mut detection,
+                        &work_sender,
+                        &mut detection_active,
+                    ).await {
+                        error!("{error}");
+                        break;
+                    }
+                }
+            }
+
+            if detection_active && !detection.pending.is_empty() {
+                if let Err(error) = flush_live_detection(
+                    &app,
+                    &dispatch_engine,
+                    &dispatch_language_session,
+                    &mut detection,
+                    &work_sender,
+                    &mut detection_active,
+                ).await {
+                    error!("{error}");
                 }
             }
 
@@ -667,7 +847,20 @@ fn format_recording_time(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::should_emit_transcript;
+    use super::{should_emit_transcript, LiveDetectionState};
+    use crate::audio::language_detection::{DetectionSource, DETECTION_MAX_SAMPLES};
+    use crate::audio::recording_state::DeviceType;
+    use crate::audio::AudioChunk;
+
+    fn detection_chunk(id: u64, device_type: DeviceType, samples: Vec<f32>) -> AudioChunk {
+        AudioChunk {
+            data: samples,
+            sample_rate: 16_000,
+            timestamp: 0.0,
+            chunk_id: id,
+            device_type,
+        }
+    }
 
     #[tokio::test]
     async fn aborting_a_timed_out_drain_cannot_detach_workers() {
@@ -694,5 +887,46 @@ mod tests {
         assert!(should_emit_transcript("You.", Some(0.9)));
         assert!(should_emit_transcript("thanks", None));
         assert!(!should_emit_transcript("   ", Some(0.9)));
+    }
+
+    #[test]
+    fn live_detection_preserves_original_pending_chunks() {
+        let mut state = LiveDetectionState::new();
+        state.push(detection_chunk(1, DeviceType::Microphone, vec![0.1; 8_000]));
+        state.push(detection_chunk(2, DeviceType::Microphone, vec![0.2; 8_000]));
+
+        assert!(!state.should_flush());
+        assert_eq!(
+            state.window.samples().map(|samples| samples.len()),
+            Some(16_000)
+        );
+        assert_eq!(state.pending.len(), 2);
+        assert_eq!(state.pending[0].data, vec![0.1; 8_000]);
+        assert_eq!(state.pending[1].data, vec![0.2; 8_000]);
+    }
+
+    #[test]
+    fn live_detection_prefers_system_without_dropping_pending_audio() {
+        let mut state = LiveDetectionState::new();
+        state.push(detection_chunk(1, DeviceType::Microphone, vec![0.1; 1_000]));
+        state.push(detection_chunk(2, DeviceType::System, vec![0.2; 2_000]));
+
+        assert_eq!(state.window.source(), Some(DetectionSource::System));
+        assert_eq!(state.window.samples().map(|samples| samples.len()), Some(2_000));
+        assert!(state.window.samples().unwrap().iter().all(|sample| *sample == 0.2));
+        assert_eq!(state.pending.len(), 2);
+    }
+
+    #[test]
+    fn live_detection_pending_buffer_has_a_hard_bound() {
+        let mut state = LiveDetectionState::new();
+        state.push(detection_chunk(
+            1,
+            DeviceType::Mixed,
+            vec![0.1; DETECTION_MAX_SAMPLES],
+        ));
+
+        assert!(state.should_flush());
+        assert_eq!(state.window.samples(), None);
     }
 }

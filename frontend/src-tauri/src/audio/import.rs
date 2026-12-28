@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::audio_processing::create_meeting_folder;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
+use super::language_detection::{collect_detection_samples, DetectionSource};
 use super::recording_preferences::recordings_folder_for_import;
 
 // One atomic transition per decision: the spawned worker cannot reset an
@@ -562,6 +563,29 @@ async fn run_import<R: Runtime>(
 
     let processable_count = processable_segments.len();
     info!("Processing {} segments (after splitting)", processable_count);
+
+    // Detect Once uses a bounded, detection-only aggregate. The explicit code
+    // is then reused by the existing import transcription loop.
+    let language = if !use_parakeet
+        && crate::whisper_engine::LanguageRequest::parse(language.as_deref()).is_detect_once()
+    {
+        let detection_segments = processable_segments
+            .iter()
+            .filter(|segment| segment.samples.len() >= 1600)
+            .map(|segment| (DetectionSource::Mixed, segment.samples.as_slice()))
+            .collect::<Vec<_>>();
+        if let Some(samples) = collect_detection_samples(detection_segments) {
+            let detected = batch
+                .detect_language(samples, language.clone())
+                .await?
+                .ok_or_else(|| anyhow!("Whisper returned no detected language"))?;
+            Some(detected)
+        } else {
+            language
+        }
+    } else {
+        language
+    };
 
     // Process each speech segment
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();

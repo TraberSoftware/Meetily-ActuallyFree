@@ -48,6 +48,7 @@ pub mod transcription;
 
 // Shared utilities for import and retranscription
 pub(crate) mod common;
+pub(crate) mod language_detection;
 mod batch;
 
 // Shared constants
