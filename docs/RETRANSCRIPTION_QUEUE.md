@@ -7,6 +7,13 @@ selected speaker engine. **Keep live transcript** skips both. The sidebar
 per-job Pause, Resume, Cancel, and Dismiss. Closing the window leaves work
 running in the tray. Quitting discards unfinished work; saved transcripts remain.
 
+The **Keep live transcription** preference defaults to **Always Ask**. **Always**
+automatically keeps the live transcript only when the configured live and
+post-call models match; otherwise the prompt remains. **Never** skips the
+handoff and immediately queues post-call transcription with automatic speaker
+detection. The dialog's **Never ask again** checkbox saves **Never**. These
+automatic choices apply only to the initial handoff, not speaker-only retries.
+
 In the post-recording speaker prompt, `PostCallProcessingWorker` puts the
 existing secondary and primary actions in that order in a centered column
 below the full card content. The column shrinks with the card, up to 16rem

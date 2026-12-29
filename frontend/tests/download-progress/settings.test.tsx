@@ -7,6 +7,7 @@ let nativeWhisperAvailable: boolean;
 let nativeNemotronAvailable: boolean;
 let activeEngine: string;
 let postCall: { provider: string; model: string };
+let keepLivePreference = 'alwaysAsk';
 const startDownload = mock(() => {});
 const uninstallModel = mock(() => {});
 mock.module('@/contexts/OptionalModelDownloadsContext', () => ({
@@ -17,6 +18,15 @@ mock.module('@/components/WhisperModelManager', () => ({ ModelManager: () => nul
 mock.module('@/components/ParakeetModelManager', () => ({ ParakeetModelManager: () => null }));
 mock.module('sonner', () => ({ toast: { success: () => {}, error: () => {} } }));
 mock.module('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+mock.module('@tauri-apps/plugin-store', () => ({
+  load: async () => ({
+    get: async (key: string) => key === 'keepLiveTranscription' ? keepLivePreference : null,
+    set: async (key: string, value: unknown) => {
+      if (key === 'keepLiveTranscription') keepLivePreference = value as string;
+    },
+    save: async () => {},
+  }),
+}));
 mock.module('@tauri-apps/api/core', () => ({ invoke: async (command: string) => {
   if (command === 'diarization_get_status') return { active_engine: activeEngine, nemotron_available: nativeNemotronAvailable, pyannote_available: true, model_dir: 'fixture-models', nemotron_threshold: 0.5 };
   if (command === 'whisper_get_available_models') return [{ name: 'large-v3-turbo-q5_0', status: nativeWhisperAvailable ? 'Available' : 'Missing' }];
@@ -43,6 +53,7 @@ beforeEach(() => {
   jobs = { whisper: { status: 'idle', progress: 0 }, nemotron: { status: 'idle', progress: 0 } };
   activeEngine = 'pyannote'; nativeWhisperAvailable = false; nativeNemotronAvailable = false;
   postCall = { provider: 'live', model: '' };
+  keepLivePreference = 'alwaysAsk';
   startDownload.mockClear(); uninstallModel.mockClear(); setLive.mockClear();
   Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: Object.assign(new EventTarget(), { setTimeout, clearTimeout }) });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: () => null, removeItem: () => {} } });
@@ -86,4 +97,27 @@ test('optional Settings uninstall actions target only the chosen model', async (
   expect(uninstallModel).toHaveBeenCalledWith('whisper');
   await act(async () => root.root.findByProps({ 'aria-label': 'Uninstall Nemotron' }).props.onClick());
   expect(uninstallModel).toHaveBeenCalledWith('nemotron');
+});
+
+test('Keep live transcription Always is disabled when models differ', async () => {
+  postCall = { provider: 'whisper', model: 'large-v3-turbo-q5_0' };
+  await act(async () => { root = create(<App />); });
+  const select = root.root.findByProps({ id: 'keep-live-transcription' });
+  const always = select.findAllByType('option').find(option => option.props.value === 'always')!;
+  expect(always.props.disabled).toBe(true);
+});
+
+test('Keep live transcription Always is enabled for matching models', async () => {
+  postCall = { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v3-int8' };
+  await act(async () => { root = create(<App />); });
+  const select = root.root.findByProps({ id: 'keep-live-transcription' });
+  const always = select.findAllByType('option').find(option => option.props.value === 'always')!;
+  expect(always.props.disabled).toBe(false);
+});
+
+test('Keep live transcription saves the Never preference', async () => {
+  await act(async () => { root = create(<App />); });
+  const select = root.root.findByProps({ id: 'keep-live-transcription' });
+  await act(async () => { select.props.onChange({ target: { value: 'never' } }); });
+  expect(keepLivePreference).toBe('never');
 });

@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { useDiarizationEngine } from '@/hooks/useDiarizationEngine';
@@ -12,6 +12,7 @@ import { fieldClass } from '@/components/ui/input';
 import { PostCallHandoffCard } from '@/components/PostCallHandoffCard';
 import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
 import { isVisibleParakeetModel } from '@/lib/parakeet';
+import type { KeepLiveTranscriptionPreference } from '@/lib/post-call-live-transcription';
 
 const COHERE_LANGUAGES = new Set(['en', 'zh', 'de', 'es', 'ko', 'fr', 'ja', 'pt', 'pl', 'nl', 'ar', 'it', 'vi', 'el']);
 
@@ -81,12 +82,14 @@ async function resolveEnhancementModel(
 /** Only collect choices here. The queue owns both native passes and the sidebar
  * shows their progress so the recording dock stays available to the next call. */
 export function PostCallProcessingWorker({
-  meetingId, meetingFolderPath, previous, keep,
+  meetingId, meetingFolderPath, previous, keep, preference, onPreferenceChange,
 }: {
   meetingId: string;
   meetingFolderPath?: string | null;
   previous?: Pick<RetranscriptionJob, 'message' | 'transcriptSaved'>;
   keep: () => void;
+  preference: KeepLiveTranscriptionPreference;
+  onPreferenceChange: (preference: KeepLiveTranscriptionPreference) => Promise<boolean>;
 }) {
   const jobs = usePostCallJobs()!;
   const { selectedLanguage, transcriptModelConfig } = useConfig();
@@ -94,13 +97,17 @@ export function PostCallProcessingWorker({
   const [speakerCount, setSpeakerCount] = useState('2');
   const [autoDetectSpeakers, setAutoDetectSpeakers] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const submitting = jobs.admitting.has(meetingId);
+  const [neverAskAgain, setNeverAskAgain] = useState(false);
+  const [preferenceSaving, setPreferenceSaving] = useState(false);
+  const [preferenceError, setPreferenceError] = useState<string | null>(null);
+  const automaticStarted = useRef(false);
+  const submitting = jobs.admitting.has(meetingId) || preferenceSaving;
   const submittingRef = useRef(false);
   const speakersOnly = !!previous?.transcriptSaved;
 
-  const start = async () => {
+  const start = async (automatic = false) => {
     if (submitting || submittingRef.current || !engine) return;
-    const count = isNemotron || autoDetectSpeakers ? null : Number(speakerCount);
+    const count = automatic || isNemotron || autoDetectSpeakers ? null : Number(speakerCount);
     if (count !== null && (!Number.isInteger(count) || count < 1 || count > 20)) {
       setError('Enter the total number of speakers, from 1 to 20.');
       return;
@@ -136,6 +143,54 @@ export function PostCallProcessingWorker({
       submittingRef.current = false;
     }
   };
+
+  const rememberNeverAsk = async () => {
+    if (preferenceSaving) return;
+    setNeverAskAgain(true);
+    setPreferenceSaving(true);
+    setPreferenceError(null);
+    try {
+      const saved = await onPreferenceChange('never');
+      if (!saved) throw new Error('Could not save the Keep live transcription preference.');
+    } catch (error) {
+      setNeverAskAgain(false);
+      setPreferenceError(error instanceof Error ? error.message : 'Could not save the Keep live transcription preference.');
+    } finally {
+      setPreferenceSaving(false);
+    }
+  };
+
+  const automatic = preference === 'never' && !previous;
+  useEffect(() => {
+    if (!automatic || automaticStarted.current || !engine || submitting) return;
+    automaticStarted.current = true;
+    void start(true);
+  }, [automatic, engine, submitting, start]);
+
+  if (automatic) {
+    const automaticError = error || jobs.error || engineError;
+    return (
+      <PostCallHandoffCard
+        centered
+        busy={submitting}
+        title="Processing post-call transcription"
+        detail="Automatic speaker detection"
+      >
+        <div className="space-y-3">
+          {automaticError ? (
+            <p role="alert" className="text-sm text-af-danger">{automaticError}</p>
+          ) : (
+            <p role="status" className="text-sm text-af-text-3">Starting post-call transcription and automatic speaker detection…</p>
+          )}
+          {automaticError && (
+            <Button className={handoffActionClass} disabled={!engine || submitting} onClick={() => void start(true)}>
+              Retry
+            </Button>
+          )}
+        </div>
+      </PostCallHandoffCard>
+    );
+  }
 
   const choiceClass = (selected: boolean) => cn(
     'h-9 rounded-lg border text-sm font-semibold transition-colors',
@@ -209,6 +264,21 @@ export function PostCallProcessingWorker({
         )}
         {(error || jobs.error) && <p role="alert" className="text-sm text-af-danger">{error || jobs.error}</p>}
         <div className="mx-auto grid w-full max-w-64 gap-2">
+          {!previous && (
+            <label className="flex items-center gap-2 text-xs text-af-text-2">
+              <input
+                type="checkbox"
+                aria-label="Never ask again"
+                checked={neverAskAgain}
+                disabled={preferenceSaving}
+                onChange={(event) => {
+                  if (event.target.checked) void rememberNeverAsk();
+                }}
+              />
+              <span>Never ask again</span>
+            </label>
+          )}
+          {preferenceError && <p role="alert" className="text-xs text-af-danger">{preferenceError}</p>}
           <Button variant="ghost" className={handoffActionClass} onClick={keep}>
             {speakersOnly ? 'Keep saved transcript' : 'Keep live transcript'}
           </Button>

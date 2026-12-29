@@ -16,6 +16,8 @@ let admissionError: string | undefined;
 let selectedLanguage: string | null = null;
 let whisperModels: Array<{ name: string; status: string }> = [];
 let cohereModels: Array<{ name: string; status: string }> = [];
+let keepLivePreference = 'alwaysAsk';
+let liveModelConfig = { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v2' };
 let sequence = 0;
 const admitted = () => calls.filter(([name]) => name === 'start_retranscription_command');
 function row(meetingId: string, options: Partial<RetranscriptionJob> = {}): RetranscriptionJob {
@@ -43,6 +45,15 @@ Object.assign(globalThis, { React,
 mock.module('@tauri-apps/api/event', () => ({ listen: async (name: string, fn: any) => {
   events.set(name, fn); return () => events.delete(name);
 } }));
+mock.module('@tauri-apps/plugin-store', () => ({
+  load: async () => ({
+    get: async (key: string) => key === 'keepLiveTranscription' ? keepLivePreference : null,
+    set: async (key: string, value: unknown) => {
+      if (key === 'keepLiveTranscription') keepLivePreference = value as string;
+    },
+    save: async () => {},
+  }),
+}));
 mock.module('@tauri-apps/api/core', () => ({ invoke: async (name: string, args: any) => {
   calls.push([name, args]);
   if (name === 'retranscription_queue') return pendingRead ?? snapshot;
@@ -69,7 +80,7 @@ mock.module('@tauri-apps/api/core', () => ({ invoke: async (name: string, args: 
   if (name === 'cohere_get_available_models') return cohereModels;
 } }));
 mock.module('@/hooks/useDiarizationEngine', () => ({ useDiarizationEngine: () => ({ engine: 'nemotron', isNemotron: true }) }));
-mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedLanguage, transcriptModelConfig: {} }) }));
+mock.module('@/contexts/ConfigContext', () => ({ useConfig: () => ({ selectedLanguage, transcriptModelConfig: liveModelConfig }) }));
 mock.module('@/lib/parakeet', () => ({ isVisibleParakeetModel: () => true }));
 mock.module('@/lib/workspace-api', () => ({ announceChange: () => {} }));
 const wrap = ({ children }: any) => <>{children}</>;
@@ -123,6 +134,7 @@ beforeEach(() => {
   storage.clear(); calls.length = 0; refreshA.mockClear(); refreshB.mockClear(); completeA.mockClear(); completeB.mockClear();
   snapshot = empty(); pendingRead = undefined; admissionError = undefined; sequence = 0;
   pendingConfig = undefined; pendingReply = undefined; selectedLanguage = null; whisperModels = []; cohereModels = [];
+  keepLivePreference = 'alwaysAsk'; liveModelConfig = { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v2' };
 });
 afterEach(async () => { await act(async () => root?.unmount()); events.clear(); });
 
@@ -213,6 +225,63 @@ test('Escape dismisses the prompt without starting work', async () => {
   await act(async () => root.root.findByType('section').props.onKeyDown({ key: 'Escape' }));
   expect(calls.map(([name]) => name)).toEqual(['retranscription_queue']);
   expect(completeA).toHaveBeenCalledTimes(1);
+});
+
+test('never preference starts post-call with automatic speaker detection immediately', async () => {
+  keepLivePreference = 'never';
+  await act(async () => { root = create(<App />); });
+  expect(admitted()).toHaveLength(1);
+  expect(admitted()[0][1].postCall).toEqual({ engine: 'nemotron', numSpeakers: null, speakersOnly: false });
+  expect(button('Keep live transcript')).toBeUndefined();
+});
+
+test('never ask again saves the preference and starts automatic diarization', async () => {
+  await act(async () => { root = create(<App />); });
+  const checkbox = root.root.findByProps({ 'aria-label': 'Never ask again' });
+  await act(async () => { checkbox.props.onChange({ target: { checked: true } }); });
+  expect(keepLivePreference).toBe('never');
+  expect(admitted()).toHaveLength(1);
+  expect(admitted()[0][1].postCall).toEqual({ engine: 'nemotron', numSpeakers: null, speakersOnly: false });
+});
+
+test('always preference keeps matching live and post-call models without asking', async () => {
+  keepLivePreference = 'always';
+  pendingConfig = Promise.resolve({ provider: 'parakeet', model: 'parakeet-tdt-0.6b-v2' });
+  await act(async () => { root = create(<App />); });
+  expect(admitted()).toHaveLength(0);
+  expect(completeA).toHaveBeenCalledTimes(1);
+  expect(button('Keep live transcript')).toBeUndefined();
+});
+
+test('always preference asks again when live and post-call models differ', async () => {
+  keepLivePreference = 'always';
+  pendingConfig = Promise.resolve({ provider: 'whisper', model: 'fixture' });
+  whisperModels = [{ name: 'fixture', status: 'Available' }];
+  await act(async () => { root = create(<App />); });
+  expect(button('Keep live transcript')).toBeDefined();
+  expect(admitted()).toHaveLength(0);
+});
+
+test('always preference recognizes localWhisper and whisper as the same model', async () => {
+  keepLivePreference = 'always';
+  liveModelConfig = { provider: 'localWhisper', model: 'fixture' };
+  pendingConfig = Promise.resolve({ provider: 'whisper', model: 'fixture' });
+  whisperModels = [{ name: 'fixture', status: 'Available' }];
+  await act(async () => { root = create(<App />); });
+  expect(admitted()).toHaveLength(0);
+  expect(completeA).toHaveBeenCalledTimes(1);
+});
+
+test('never preference preserves speaker-only retries', async () => {
+  keepLivePreference = 'never';
+  await act(async () => { root = create(<App />); });
+  expect(admitted()).toHaveLength(1);
+  await publish(update('job-1', { status: 'failed', transcriptSaved: true, message: 'Speaker pass failed' }));
+  expect(button('Retry speakers')).toBeDefined();
+  expect(admitted()).toHaveLength(1);
+  await act(async () => { await button('Retry speakers').props.onClick(); });
+  expect(admitted()).toHaveLength(2);
+  expect(admitted()[1][1].postCall.speakersOnly).toBe(true);
 });
 
 test('returning to an active meeting does not reopen or duplicate its job', async () => {

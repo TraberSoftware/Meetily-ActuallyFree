@@ -20,6 +20,13 @@ import { CohereModelManager } from './CohereModelManager';
 import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
 import { isVisibleParakeetModel } from '@/lib/parakeet';
 import { useLabs } from '@/hooks/useLabs';
+import {
+    DEFAULT_KEEP_LIVE_TRANSCRIPTION,
+    isSameTranscriptionModel,
+    loadKeepLiveTranscriptionPreference,
+    saveKeepLiveTranscriptionPreference,
+    type KeepLiveTranscriptionPreference,
+} from '@/lib/post-call-live-transcription';
 
 export interface TranscriptModelProps {
     provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
@@ -121,6 +128,12 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [isSavingPostCall, setIsSavingPostCall] = useState(false);
     const [postCallSaved, setPostCallSaved] = useState(false);
     const [postCallError, setPostCallError] = useState<string | null>(null);
+    const [keepLivePreference, setKeepLivePreference] = useState<KeepLiveTranscriptionPreference>(
+        DEFAULT_KEEP_LIVE_TRANSCRIPTION,
+    );
+    const [keepLivePreferenceLoaded, setKeepLivePreferenceLoaded] = useState(false);
+    const [keepLivePreferenceSaving, setKeepLivePreferenceSaving] = useState(false);
+    const [keepLivePreferenceError, setKeepLivePreferenceError] = useState<string | null>(null);
     const [vocabulary, setVocabulary] = useState('');
     const [isSavingVocabulary, setIsSavingVocabulary] = useState(false);
     const [vocabularySaved, setVocabularySaved] = useState(false);
@@ -154,6 +167,16 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
         invoke<RecordingPreferences>('get_recording_preferences')
             .then((p) => setRealTimeTranscription(p.real_time_transcription ?? false))
             .catch(() => {});
+    }, []);
+
+    useEffect(() => {
+        let disposed = false;
+        void loadKeepLiveTranscriptionPreference().then(preference => {
+            if (disposed) return;
+            setKeepLivePreference(preference);
+            setKeepLivePreferenceLoaded(true);
+        });
+        return () => { disposed = true; };
     }, []);
 
     const handleToggleRealTime = async (checked: boolean) => {
@@ -372,6 +395,26 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const effectivePostCallModel = postCallConfig.provider === 'live'
         ? transcriptModelConfig.model
         : postCallConfig.model;
+    const sameTranscriptionModel = !isLoadingPostCall && !isSavingPostCall && !isSavingLive && !postCallError
+        && isSameTranscriptionModel(transcriptModelConfig, postCallConfig);
+    const selectedKeepLivePreference = keepLivePreference === 'always' && !sameTranscriptionModel
+        ? 'alwaysAsk'
+        : keepLivePreference;
+    const handleKeepLivePreference = async (next: KeepLiveTranscriptionPreference) => {
+        if (next === 'always' && !sameTranscriptionModel) return;
+        setKeepLivePreferenceSaving(true);
+        setKeepLivePreferenceError(null);
+        try {
+            await saveKeepLiveTranscriptionPreference(next);
+            setKeepLivePreference(next);
+        } catch (error) {
+            const message = typeof error === 'string' ? error : String(error);
+            setKeepLivePreferenceError(message);
+            toast.error('Could not save Keep live transcription preference', { description: message });
+        } finally {
+            setKeepLivePreferenceSaving(false);
+        }
+    };
     const postCallWhisperModel = installedWhisperModels.find((model) => model.name === effectivePostCallModel)
         || installedWhisperModels[0];
     const postCallCohereModel = installedModels.find((model) => model.provider === 'cohere-local' && model.name === effectivePostCallModel)
@@ -430,6 +473,30 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         </Button>
                     )}
                 </ProviderCard>
+
+                <div className="rounded-xl border border-[var(--af-border-strong)] bg-[var(--af-panel)] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                            <Label htmlFor="keep-live-transcription" className="font-semibold">Keep live transcription</Label>
+                            <p className="mt-1 text-xs text-[var(--af-text-2)]">
+                                Choose whether to keep the live transcript or process it again after the meeting.
+                            </p>
+                        </div>
+                        <select
+                            id="keep-live-transcription"
+                            aria-label="Keep live transcription"
+                            value={selectedKeepLivePreference}
+                            disabled={!keepLivePreferenceLoaded || keepLivePreferenceSaving}
+                            onChange={(event) => void handleKeepLivePreference(event.target.value as KeepLiveTranscriptionPreference)}
+                            className="h-9 rounded-md border border-af-border bg-af-panel px-3 text-sm text-af-text"
+                        >
+                            <option value="alwaysAsk">Always Ask</option>
+                            <option value="always" disabled={!sameTranscriptionModel}>Always</option>
+                            <option value="never">Never</option>
+                        </select>
+                    </div>
+                    {keepLivePreferenceError && <p role="alert" className="mt-2 text-xs text-af-danger">{keepLivePreferenceError}</p>}
+                </div>
 
                 {/* Faster Transcription Toggle */}
                 <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--af-border-strong)] bg-[var(--af-panel)] p-4">

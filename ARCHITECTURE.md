@@ -612,8 +612,12 @@ These hints are trusted only when that diarization run actually used both
 retained source tracks; legacy mixed recordings must still rely on clustering
 and voiceprint evidence.
 
-“Keep live transcript”, X, and Escape resolve the choice without either pass.
-After ASR commits, a failed or cancelled speaker pass can be retried by itself.
+The **Keep live transcription** preference controls the initial handoff:
+**Always Ask** shows the choice, **Always** keeps the live transcript only when
+the configured models match, and **Never** immediately queues post-call ASR with
+automatic speaker detection. “Keep live transcript”, X, and Escape resolve the
+choice without either pass in Always Ask mode. After ASR commits, a failed or
+cancelled speaker pass can be retried by itself.
 Register for native snapshots before the first read and ignore older revisions.
 Controls target the job ID; requests to pause or cancel take effect at worker
 checkpoints. Model fallback stays within the configured local provider. A
