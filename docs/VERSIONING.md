@@ -1,6 +1,6 @@
 # Fork versioning
 
-Current fork version: **0.2.27-t**.
+Current fork version: **0.2.28-t**.
 
 This independent fork uses `-t` as a semver prerelease suffix to distinguish its builds from the original project. The numeric portion follows the upstream release sequence and is incremented for a new fork release.
 

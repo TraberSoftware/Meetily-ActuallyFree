@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### v0.2.28-t
+
+- Increase the fork version to `0.2.28-t`.
+
 ### v0.2.27-t
 
 - Set the fork version to `0.2.27-t` and document the `-t` semver prerelease
