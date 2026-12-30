@@ -3,9 +3,20 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
-import { AutoExportSettings } from '../../src/components/AutoExportSettings';
 import { AUTO_EXPORT_CHANGED, type AutoExportSettings as Settings } from '../../src/lib/auto-export';
 import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale, type Locale } from '../../src/i18n';
+
+const dialogWrap = ({ children }: { children?: React.ReactNode }) => <>{children}</>;
+const dialogRoot = ({ open, children }: { open: boolean; children?: React.ReactNode }) => open ? <>{children}</> : null;
+mock.module('@/components/ui/dialog', () => ({
+  Dialog: dialogRoot,
+  DialogContent: dialogWrap,
+  DialogDescription: ({ children }: { children?: React.ReactNode }) => <p>{children}</p>,
+  DialogFooter: dialogWrap,
+  DialogHeader: dialogWrap,
+  DialogTitle: ({ children }: { children?: React.ReactNode }) => <h2>{children}</h2>,
+}));
+const { AutoExportSettings } = await import('../../src/components/AutoExportSettings');
 
 let tree: ReactTestRenderer;
 let saved: Settings;
@@ -13,6 +24,7 @@ let selected: { id: string; folder: string } | null;
 let reject: string | undefined;
 let changes: unknown[];
 let retries: number;
+let regenerations: unknown[];
 let claims: unknown[];
 let queue: unknown[];
 let saving: Promise<void> | undefined;
@@ -25,14 +37,21 @@ beforeEach(() => {
   selected = null;
   changes = [];
   retries = 0;
+  regenerations = [];
   claims = [];
   queue = [];
   saving = undefined;
   saved = {
     version: 0, enabled: false, folder: null, format: 'markdown', pattern: '{date} {time} {title}',
+    exportAfterSummary: true, includeTranscriptions: false,
     pending: 0, failed: 0, failure: null, failedMeeting: null, failedFile: null,
   };
   mockIPC((cmd, args) => {
+    if (cmd === 'api_regenerate_auto_exports') {
+      regenerations.push(args);
+      if (cmd === reject) throw new Error('private address');
+      return;
+    }
     if (cmd === reject) throw new Error('private address');
     if (cmd === 'api_next_auto_export') {
       claims.push(args);
@@ -53,6 +72,8 @@ beforeEach(() => {
       ...saved, version: saved.version + 1, enabled: change.enabled,
       folder: !change.enabled ? null : change.selection ? selected!.folder : saved.folder,
       pattern: change.pattern ?? saved.pattern, format: change.format ?? saved.format,
+      exportAfterSummary: change.exportAfterSummary ?? saved.exportAfterSummary,
+      includeTranscriptions: change.includeTranscriptions ?? saved.includeTranscriptions,
       pending: 0, failed: 0,
     };
   }, { shouldMockEvents: true });
@@ -70,7 +91,16 @@ const switchWindow = (locale: Locale) => act(() => {
   window.dispatchEvent(Object.assign(new Event('storage'), { key: LOCALE_STORAGE_KEY, newValue: locale }));
 });
 const content = () => JSON.stringify(tree.toJSON());
-const input = () => tree.root.findByType('input').props;
+const input = () => tree.root.findAllByType('input').find(item => item.props['aria-describedby'] === 'auto-export-help auto-export-example')!.props;
+const settingSwitch = (label: string) => {
+  const node = tree.root.findAllByType('button').find(item => item.props['aria-label'] === label);
+  if (!node) throw new Error(`Missing switch ${label}`);
+  return { checked: node.props['aria-checked'], onClick: node.props.onClick };
+};
+const toggleSwitch = (label: string) => act(() => {
+  settingSwitch(label).onClick({ isPropagationStopped: () => false, stopPropagation: () => {} });
+});
+const checkbox = () => tree.root.findAllByType('input').find(item => item.props.id === 'auto-export-regenerate-backup')!.props;
 const button = (label: string) => {
   const node = tree.root.findAllByType('button').find(item => item.children.includes(label));
   if (!node) throw new Error(`Missing ${label}`);
@@ -108,12 +138,75 @@ test('choosing a folder, cancelling and editing settings require explicit consen
   await click(enable);
   expect(changes).toEqual([{
     version: 0, enabled: true, selection: 'picker-token', format: 'docx', pattern: 'Notes {date} {time} {title} Final',
+    exportAfterSummary: true, includeTranscriptions: false,
   }]);
   expect(button('Save changes').disabled).toBe(true);
   edit('Invalid / filename');
   await click('Turn off');
   expect(changes.at(-1)).toEqual({ version: 1, enabled: false });
   expect(content()).toContain('No folder selected');
+});
+
+test('filename previews support one short ID token without a duplicate suffix', async () => {
+  saved = { ...saved, enabled: true, folder: 'C:/synthetic' };
+  await mount();
+  edit('Meeting {id} {title}');
+  expect(content()).toContain('Meeting 1a2b3c4d5e6f Design review.md');
+  expect(content()).not.toContain('Design review~1a2b3c4d5e6f');
+  for (const pattern of ['{id}{id}', '{date}{date}', '{time}{time}', '{title}{title}']) {
+    edit(pattern);
+    expect(input()['aria-invalid']).toBe(true);
+  }
+  edit('Meeting {title}');
+  expect(content()).toContain('Meeting Design review~1a2b3c4d5e6f.md');
+});
+
+test('summary and transcript switches use defaults and explicit save or discard drafts', async () => {
+  const legacy: Partial<Settings> = { ...saved, enabled: true, folder: 'C:/synthetic' };
+  delete legacy.exportAfterSummary;
+  delete legacy.includeTranscriptions;
+  saved = legacy as Settings;
+  await mount();
+  expect(settingSwitch('Export after summary').checked).toBe(true);
+  expect(settingSwitch('Include transcriptions').checked).toBe(false);
+
+  toggleSwitch('Export after summary');
+  toggleSwitch('Include transcriptions');
+  expect(button('Save changes').disabled).toBe(false);
+  await click('Discard changes');
+  expect(settingSwitch('Export after summary').checked).toBe(true);
+  expect(settingSwitch('Include transcriptions').checked).toBe(false);
+  expect(changes).toEqual([]);
+
+  toggleSwitch('Export after summary');
+  toggleSwitch('Include transcriptions');
+  await click('Save changes');
+  expect(changes).toHaveLength(1);
+  expect(changes[0]).toMatchObject({
+    enabled: true, version: 0, exportAfterSummary: false, includeTranscriptions: true,
+  });
+});
+
+test('regeneration requires confirmation, supports backup, cancel and safe IPC failure', async () => {
+  saved = { ...saved, enabled: true, folder: 'C:/synthetic' };
+  await mount();
+  await click('Regenerate exported files');
+  expect(content()).toContain('Existing exported files will be removed or replaced');
+  expect(regenerations).toEqual([]);
+  await click('Cancel');
+  expect(regenerations).toEqual([]);
+
+  await click('Regenerate exported files');
+  act(() => { checkbox().onChange({ target: { checked: true } }); });
+  await click('Regenerate files');
+  expect(regenerations).toEqual([{ backup: true }]);
+
+  reject = 'api_regenerate_auto_exports';
+  await click('Regenerate exported files');
+  await click('Regenerate files');
+  expect(regenerations).toEqual([{ backup: true }, { backup: false }]);
+  expect(content()).toContain('Could not regenerate exported files');
+  expect(content()).not.toContain('private address');
 });
 
 test('status events keep an unsaved draft, identify conflicts, and retry only on request', async () => {
@@ -158,7 +251,7 @@ test('language switches preserve folder consent, executable pattern fields and f
   expect(content()).toContain('文件包含说话人姓名，并且未加密');
   expect(content()).toContain('正在写入的文件仍可能完成');
   expect(content()).toContain('对于中文等其他文字，请选择 Markdown 或 Word');
-  expect(content()).toContain('使用 {date}、{time} 和 {title}');
+  expect(content()).toContain('使用 {date}、{time}、{title} 和 {id}');
   expect(content()).toContain(selected.folder);
   expect(content()).toContain('会议 2026-09-14 14-30-00 Design review~1a2b3c4d5e6f.pdf');
   switchWindow('en');
@@ -166,7 +259,10 @@ test('language switches preserve folder consent, executable pattern fields and f
   expect(input().value).toBe(pattern);
   expect(changes).toEqual([]);
   await click('开启自动导出');
-  expect(changes).toEqual([{ enabled: true, version: 0, selection: selected.id, format: 'pdf', pattern }]);
+  expect(changes).toEqual([{
+    enabled: true, version: 0, selection: selected.id, format: 'pdf', pattern,
+    exportAfterSummary: true, includeTranscriptions: false,
+  }]);
 
   saved = { ...saved, failed: 1, failure: 'conflict', failedFile: 'Fixture {title}.pdf' };
   await refresh();

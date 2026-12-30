@@ -19,12 +19,14 @@ export interface ConfirmDialogProps {
   onOpenChange: (open: boolean) => void
   title: string
   description?: React.ReactNode
+  children?: React.ReactNode
   confirmLabel?: string
   cancelLabel?: string
   initialFocus?: "confirm" | "cancel"
   onCloseAutoFocus?: React.ComponentProps<typeof DialogContent>["onCloseAutoFocus"]
   /** `danger` for destructive actions (delete, remove). */
   variant?: "default" | "danger"
+  confirmDisabled?: boolean
   onConfirm: () => void | Promise<void>
 }
 
@@ -34,11 +36,13 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   description,
+  children,
   confirmLabel,
   cancelLabel,
   initialFocus = "confirm",
   onCloseAutoFocus,
   variant = "default",
+  confirmDisabled = false,
   onConfirm,
 }: ConfirmDialogProps) {
   const { t } = useI18n()
@@ -70,6 +74,7 @@ export function ConfirmDialog({
             </div>
           </div>
         </DialogHeader>
+        {children}
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={working}>
             {cancelLabel ?? t('ui.cancel')}
@@ -79,6 +84,7 @@ export function ConfirmDialog({
             variant={variant === "danger" ? "danger" : "primary"}
             onClick={confirm}
             loading={working}
+            disabled={working || confirmDisabled}
             autoFocus={initialFocus === "confirm"}
           >
             {confirmLabel ?? t('ui.confirm')}

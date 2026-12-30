@@ -324,6 +324,8 @@ async fn disabling_during_a_folder_probe_revokes_both_choices_and_cannot_be_undo
                 selection: Some(choice.id),
                 format: Some(Format::Markdown),
                 pattern: Some("{date}".into()),
+                export_after_summary: false,
+                include_transcriptions: true,
             }
         ),
         async {
@@ -338,4 +340,91 @@ async fn disabling_during_a_folder_probe_revokes_both_choices_and_cannot_be_undo
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
     f.save("Still disabled").await;
     f.idle().await;
+}
+
+#[tokio::test]
+async fn withdrawal_restores_original_receipt_after_observing_pending_digest() {
+    let db = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let database = db.to_str().unwrap();
+    let mut f = Fixture::open(database, 1).await;
+    f.enable(f.folder.path()).await;
+    let id = f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Original").await,
+        Reply::Saved
+    ));
+    let target = f.paths().pop().unwrap();
+    let original: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT filename, digest, pending_digest FROM auto_export_files
+         WHERE meeting_id = ? AND format = 'markdown'",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+
+    f.complete(&id, json!({"markdown":"Published"})).await;
+    let job = f.ready().await;
+    let hold = f.block(Stage::Published);
+    let (result, ()) = tokio::join!(
+        f.service.finish(
+            &f.pool,
+            job["ticket"].as_str().unwrap(),
+            Ok(b"# Published".to_vec()),
+        ),
+        async {
+            hold.wait().await;
+            assert_eq!(fs::read_to_string(&target).unwrap(), "# Published");
+            timeout(Duration::from_secs(2), f.pool.close())
+                .await
+                .unwrap();
+            hold.release();
+        }
+    );
+    assert!(matches!(result, Err(Error::Database)));
+
+    let reopened = DatabaseManager::new(database, "").await.unwrap();
+    f.pool = reopened.pool().clone();
+    let pending: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT filename, digest, pending_digest FROM auto_export_files
+         WHERE meeting_id = ? AND format = 'markdown'",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending.0, original.0);
+    assert_eq!(pending.1, original.1);
+    assert_ne!(pending.2.as_deref(), Some(original.1.as_str()));
+
+    let next = serde_json::to_value(queue::next(&f.pool, true).await.unwrap()).unwrap();
+    let job = next["job"].clone();
+    let hold = f.block(Stage::Verify);
+    let (result, ()) = tokio::join!(f.finish(&job, "# Withdraw"), async {
+        hold.wait().await;
+        Meetings::update_meeting_title(&f.pool, &id, "Invalidated")
+            .await
+            .unwrap();
+        hold.release();
+    });
+    assert!(matches!(result, Reply::Superseded));
+    let restored: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT filename, digest, pending_digest FROM auto_export_files
+         WHERE meeting_id = ? AND format = 'markdown'",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(restored, pending);
+    assert_eq!(restored.1, original.1);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "# Published");
+
+    let retry = f.ready().await;
+    assert!(matches!(
+        f.finish(&retry, "# Recovered").await,
+        Reply::Saved
+    ));
+    assert_eq!(fs::read_to_string(target).unwrap(), "# Recovered");
+    reopened.cleanup().await.unwrap();
 }

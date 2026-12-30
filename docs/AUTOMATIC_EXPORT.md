@@ -6,11 +6,16 @@ Browsing, cancelling or leaving an unsaved draft does not enable it. The files
 are unencrypted and include speaker names. Use a trusted folder and account
 for any sharing or synchronization.
 
-Each new recording or audio import gets one document containing the saved
-transcript and, when available, the visible AI summary. A summary can arrive
-later. The document omits empty sections, personal notes, separate action
-items, backup summaries, cached translations, audio and recording paths.
-Automatic export never starts transcription or summary generation.
+Each participating recording or audio import gets one document according to
+the automatic export settings. **Export after summary** is enabled by default,
+so a meeting without a usable generated or saved summary waits instead of being
+exported; a later summary completion releases that work. Disable it to export
+meetings without a summary. **Include transcriptions** is disabled by default:
+the document then contains only the available summary (and meeting metadata),
+while enabling it includes the original ordered transcript. Empty sections,
+personal notes, separate action items, backup summaries, cached translations,
+audio and recording paths are omitted. Automatic export never starts
+transcription or summary generation.
 
 There is no initial export of existing meetings. Renaming a meeting, editing
 its transcript text, replacing its turns, saving a summary or successfully
@@ -22,15 +27,27 @@ history.
 ## Destination and recovery
 
 - Formats are Markdown, PDF, Word (.docx), text and JSON. The filename pattern
-  accepts `{date}` (`YYYY-MM-DD`), `{time}` (`HH-MM-SS`) and `{title}` once each,
-  in any order. All are optional. Surround them with letters, numbers, spaces,
-  `-`, `_`, parentheses or square brackets. Use at most 96 UTF-8 bytes. Dates
-  use local meeting start time. Meetily sanitizes and shortens the title,
-  appends a short ID derived from the meeting ID, and supplies the extension.
-- The first successful name is stable per meeting, directory and format.
-  Retitles and pattern changes keep existing filenames. Changing the format
-  creates a separate document on the next applicable save. A folder change
-  applies to outstanding work and future saves; completed files stay put.
+  accepts `{date}` (`YYYY-MM-DD`), `{time}` (`HH-MM-SS`), `{title}` and `{id}`
+  once each, in any order. All are optional. Surround them with letters,
+  numbers, spaces, `-`, `_`, parentheses or square brackets. Use at most 96
+  UTF-8 bytes. Dates use local meeting start time. Meetily sanitizes and
+  shortens the title and supplies the extension. `{id}` is the existing
+  12-character short ID derived from the meeting ID. When `{id}` is present it
+  replaces the usual implicit `~<short-id>` suffix; without `{id}`, that suffix
+  is still appended.
+- The first successful name is stable per meeting, directory and format during
+  ordinary updates. Retitles and pattern changes keep existing filenames.
+  **Regenerate exported files** is the explicit exception: it applies the
+  current pattern and content settings. Changing the format creates a separate
+  document on the next applicable save. A folder change applies to outstanding
+  work and future saves; completed files stay put.
+- **Regenerate exported files** asks for confirmation before replacing the
+  managed files for the currently approved folder and current format. Other
+  folders and historical formats are left untouched. The optional backup
+  choice moves each verified existing file into a timestamped, no-clobber folder
+  inside that export folder before the replacement is published. Without a
+  backup, the old file is replaced or removed as part of regeneration. The
+  choice is stored with the queued work so a WebView reload cannot lose it.
 - A failure toast links to General. It shows counts, the first affected
   meeting or filename and recovery advice. Move an edited copy aside, reconnect
   the original drive, close the file in an editor, or pick another format as
@@ -46,9 +63,10 @@ history.
 ## Ownership and integration
 
 1. `AutoExportSettings.tsx` uses `api_get_auto_export`,
-   `api_select_auto_export_folder`, `api_save_auto_export` and
-   `api_retry_auto_exports`. Only the main window can call the six commands in
-   `auto_export/commands.rs`. The native picker returns a one-use selection ID
+   `api_select_auto_export_folder`, `api_save_auto_export`,
+   `api_retry_auto_exports` and `api_regenerate_auto_exports`. Only the main
+   window can call the seven commands in `auto_export/commands.rs`. The native
+   picker returns a one-use selection ID
    and display path. Saving checks the settings version and write access.
    SQLite stores an opaque grant ID. The canonical directory and filesystem
    identity live in `auto-export-<uuid>.json` under the install data root.
@@ -61,10 +79,14 @@ history.
    meeting has one row; newer changes invalidate an in-flight ticket and move
    that meeting behind other waiting jobs. The `saved` state tracks
    participation. No content is copied into the queue.
-   `DatabaseManager` installs SQLx update/rollback/commit hooks on each managed
-   connection. They only mark changes and wake a listener. A coalesced
-   `auto-export-changed` event carries no meeting data. Shutdown closes the
-   pool and ends the listener. Preserve these hooks if adding other listeners.
+   `20261230000000_auto_export_enhancements.sql` adds the summary/transcript
+   settings and durable regeneration flags, and preserves those flags when a
+   source edit reorders a job. `DatabaseManager` installs SQLx
+   update/rollback/commit hooks on each managed connection, including
+   `summary_processes` so a later summary wakes deferred work. They only mark
+   changes and wake a listener. A coalesced `auto-export-changed` event carries
+   no meeting data. Shutdown closes the pool and ends the listener. Preserve
+   these hooks if adding other listeners.
 3. Stop (`TranscriptsRepository::save_transcript`) and audio import
    (`create_meeting_with_transcripts`) commit the meeting and turns together.
    On the `e103599` base, `audio/retranscription.rs::run_retranscription` commits
@@ -81,9 +103,12 @@ history.
    `auto_export_changes(meeting_id, enroll)` in the **source transaction**;
    use `0` for derived updates and `1` for an explicit meeting save.
 4. `AutoExportWorker.tsx` lives above route changes in the main layout.
-   `api_next_auto_export` claims one queued meeting and reads title, duration,
-   ordered turns and saved summary in one SQLite snapshot. `saved_export_summary`
-   shares the [manual export](MEETING_EXPORT.md) read-only recovery checks.
+   `api_next_auto_export` claims one ready queued meeting and reads title,
+   duration, saved summary and, only when **Include transcriptions** is enabled,
+   the ordered turns in one SQLite snapshot. With **Export after summary**
+   enabled, an unready meeting is returned to the queue without blocking later
+   ready meetings. `saved_export_summary` shares the
+   [manual export](MEETING_EXPORT.md) read-only recovery checks.
    `auto-export.worker.ts` uses `savedMeetingMarkdown` and `encodeExport` in
    a separate worker. The date includes the year instead of a relative day.
    `api_finish_auto_export` receives bytes and the ticket, or a failure code.
@@ -118,29 +143,41 @@ history.
 
 - The main WebView must run for rendering to progress. One render runs at a
   time, with a 90-second worker timeout, a 25,000-turn / 8 MiB saved-input
-  limit, a 75,000-line guard for Word/PDF and a 32 MiB output limit. Unsupported
-  Helvetica/WinAnsi text in PDF and invalid XML characters in Word fail with
-  advice to choose a different format. These checks preserve the prior file.
+  limit when transcripts are included, a 75,000-line guard for Word/PDF and a
+  32 MiB output limit. Unsupported Helvetica/WinAnsi text in PDF and invalid XML
+  characters in Word fail with advice to choose a different format. These
+  checks preserve the prior file.
 - The filesystem and SQLite cannot share a crash-atomic commit. A hard stop
-  can leave a staging file. If a rename has an uncertain outcome or the app
-  exits before confirmation, the next authorized attempt accepts only the
-  confirmed or pending file identity **and** bytes. It reports a conflict for
-  external edits and replacements. A competing process can still race the
-  final metadata check and rename. Use a trusted local directory. A stalled
-  filesystem can delay subsequent automatic exports. The worker timeout
-  applies to rendering only; saving to the library and revocation stay available.
-- From `frontend/`, run `bun test tests/lib/auto-export.test.ts` and
-  `bun test tests/settings/auto-export.test.tsx` separately. They exercise
-  worker output (including Word XML), format failures, wakeup coalescing,
-  transport recovery, opt-in, stale drafts, retry and disable. Run
-  `bun scripts/test-isolated.mjs` for the existing export and app regressions.
+  can leave a staging file. Regeneration is also not crash-atomic across the
+  old-file move and new-file rename: an interrupted no-backup move can leave a
+  verified hidden temporary file, and backup/pending-receipt state can require
+  an explicit retry. Regeneration moves use hard links to preserve the verified
+  file identity; FAT/network shares without hard-link support fail closed rather
+  than silently copying and weakening that check. Unverified files are left in
+  place. If a rename has an uncertain outcome or the app exits before confirmation, the next authorized
+  attempt accepts only the confirmed or pending file identity **and** bytes. It
+  reports a conflict for external edits and replacements. A competing process
+  can still race the final metadata check and rename. Use a trusted local
+  directory. A stalled filesystem can delay subsequent automatic exports. The
+  worker timeout applies to rendering only; saving to the library and revocation
+  stay available.
+- From `frontend/`, run `bun test tests/lib/auto-export.test.ts`,
+  `bun test tests/settings/auto-export.test.tsx`,
+  `bun test tests/i18n/messages.test.ts` and
+  `bun test tests/i18n/fields.test.tsx` separately. They exercise summary-only
+  and transcript-inclusive worker output (including Word XML), format failures,
+  wakeup coalescing, transport recovery, opt-in, stale drafts, new switches,
+  `{id}` previews, regeneration confirmation/backup, retry, disable and catalog
+  parity. Run `bun scripts/test-isolated.mjs` for the existing export and app
+  regressions.
 - From the repository root, native filters are `cargo test -p meetily --lib
   auto_export::`, `cargo test -p meetily --lib meeting_export_` and
   `cargo test -p meetily --lib database::manager::tests`. Fixtures use synthetic
   migrated SQLite and temporary directories. They cover opt-in, committed and
-  rolled-back saves, summary recovery, label refresh, stale tickets after
-  staging, deletion, collisions, external edits, unavailable directories and
-  Windows sharing failures. Unix has a separate symlink test. The focused
+  rolled-back saves, summary-gated deferral and wakeups, transcript exclusion,
+  label refresh, stale tickets after staging, deletion, collisions, external
+  edits, regeneration backup/replacement and recovery, unavailable directories
+  and Windows sharing failures. Unix has a separate symlink test. The focused
   `auto_export::tests::publication::` group uses barriers at file sync,
   destination verification and rename handoff to simulate 5.6-second delays
   on real temporary files, beyond SQLite's five-second busy timeout. It checks

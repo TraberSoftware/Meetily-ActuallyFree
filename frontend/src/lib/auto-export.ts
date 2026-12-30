@@ -12,6 +12,8 @@ export interface AutoExportSettings {
   folder: string | null;
   format: ExportFormat;
   pattern: string;
+  exportAfterSummary: boolean;
+  includeTranscriptions: boolean;
   pending: number;
   failed: number;
   failure: string | null;
@@ -25,6 +27,8 @@ export interface AutoExportJob {
   meeting: ExportableMeeting;
   summary: unknown;
   transcripts: ExportTurn[];
+  /** Older queued snapshots omitted this field and always included turns. */
+  includeTranscriptions?: boolean;
 }
 
 export type RenderResult = { bytes: Uint8Array } | { error: 'unsupported' | 'render' | 'read' | 'too_large' };

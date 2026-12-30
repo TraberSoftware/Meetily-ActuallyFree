@@ -13,6 +13,7 @@ use crate::{
 };
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqlitePoolOptions;
 use std::{
     fs,
@@ -124,6 +125,17 @@ impl Fixture {
     }
 
     async fn enable(&self, folder: &Path) {
+        self.enable_with_options(folder, "Notes {date} {time} {title} Final", false, true)
+            .await;
+    }
+
+    async fn enable_with_options(
+        &self,
+        folder: &Path,
+        pattern: &str,
+        export_after_summary: bool,
+        include_transcriptions: bool,
+    ) {
         let selected = self
             .service
             .choose(Directory::picked(folder).unwrap())
@@ -135,8 +147,10 @@ impl Fixture {
                     enabled: true,
                     version: self.settings().await.version,
                     selection: Some(selected.id),
-                    pattern: Some("Notes {date} {time} {title} Final".into()),
+                    pattern: Some(pattern.into()),
                     format: Some(Format::Markdown),
+                    export_after_summary,
+                    include_transcriptions,
                 },
             )
             .await
@@ -184,10 +198,16 @@ impl Fixture {
                     selection: None,
                     format: None,
                     pattern: None,
+                    export_after_summary: false,
+                    include_transcriptions: true,
                 },
             )
             .await
             .unwrap();
+    }
+
+    async fn regenerate(&self, backup: bool) {
+        self.service.regenerate(&self.pool, backup).await.unwrap();
     }
 
     async fn ready(&self) -> Value {
@@ -280,6 +300,8 @@ async fn opt_in_requires_the_current_picker_choice_and_never_backfills_on_startu
         selection,
         format: Some(Format::Markdown),
         pattern: Some("{date}".into()),
+        export_after_summary: false,
+        include_transcriptions: true,
     };
     let first = f
         .service
@@ -331,7 +353,7 @@ async fn reopening_keeps_consent_but_copying_a_database_discards_grants_jobs_and
     let fresh = fresh.to_str().unwrap();
     let original = DatabaseManager::new(legacy, fresh).await.unwrap();
     sqlx::raw_sql(
-        "UPDATE auto_export_settings SET grant_id = 'fixture';
+        "UPDATE auto_export_settings SET grant_id = 'fixture', export_after_summary = 0, include_transcriptions = 1;
          INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m', 'Meeting', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
          INSERT INTO auto_export_files (meeting_id, directory_key, format, filename, digest, pending_digest)
             VALUES ('m', 'old', 'markdown', 'existing.md', 'digest', 'pending');"
@@ -589,6 +611,8 @@ async fn only_one_claim_and_one_completion_win_and_format_changes_reject_old_byt
                 selection: None,
                 format: Some(Format::Txt),
                 pattern: Some("Log".into()),
+                export_after_summary: false,
+                include_transcriptions: true,
             },
         )
         .await
@@ -702,6 +726,8 @@ async fn reload_folder_change_disable_and_deletion_invalidate_tickets_and_preser
                 selection: None,
                 format: None,
                 pattern: None,
+                export_after_summary: false,
+                include_transcriptions: true,
             },
         )
         .await
@@ -912,6 +938,8 @@ fn patterns_are_leaf_names_and_new_writes_never_clobber_a_collision() {
         format: Format::Markdown,
         meeting_id: "../untrusted".into(),
         receipt: None,
+        regenerate: false,
+        backup: false,
         pause: None,
     };
     let staged = destination().prepare(b"# Export".to_vec()).unwrap();
@@ -1050,4 +1078,562 @@ async fn a_symlink_at_an_owned_name_is_never_followed_or_replaced() {
     ));
     assert!(path.is_symlink());
     assert_eq!(fs::read_to_string(original).unwrap(), "# First");
+}
+
+#[test]
+fn id_patterns_are_single_use_and_expand_to_the_short_meeting_id() {
+    for valid in ["{id}", "{title} {id}", "{id} {date}"] {
+        assert!(files::valid_pattern(valid), "{valid:?}");
+    }
+    for invalid in ["{id}{id}", "{id} {id}", "{id} {date}{id}"] {
+        assert!(!files::valid_pattern(invalid), "{invalid:?}");
+    }
+    let change: Change = serde_json::from_value(json!({
+        "version": 0,
+        "enabled": true,
+        "exportAfterSummary": true,
+        "includeTranscriptions": false
+    }))
+    .unwrap();
+    assert!(change.export_after_summary);
+    assert!(!change.include_transcriptions);
+    // Disable remains compatible with older callers that only send the two
+    // original fields.
+    let disable: Change = serde_json::from_value(json!({"version": 0, "enabled": false})).unwrap();
+    assert!(!disable.enabled);
+
+    let folder = tempdir().unwrap();
+    let meeting_id = "meeting/../untrusted";
+    let short = format!("{:x}", Sha256::digest(meeting_id.as_bytes()))[..12].to_string();
+    let destination = || Destination {
+        directory: Directory::picked(folder.path()).unwrap(),
+        pattern: "{title} {id}".into(),
+        title: "Design review".into(),
+        created_at: start(),
+        format: Format::Markdown,
+        meeting_id: meeting_id.into(),
+        receipt: None,
+        regenerate: false,
+        backup: false,
+        pause: None,
+    };
+    let exact = destination().prepare(b"# Export".to_vec()).unwrap();
+    let expected = format!("Design review {short}.md");
+    assert_eq!(exact.receipt.filename, expected);
+    assert!(!exact.receipt.filename.contains('~'));
+    drop(exact);
+
+    let collision = folder.path().join(&expected);
+    fs::write(&collision, "Existing").unwrap();
+    let staged = destination().prepare(b"# Export".to_vec()).unwrap();
+    assert_eq!(
+        staged.receipt.filename,
+        format!("Design review {short} (2).md")
+    );
+    staged.publish(|| Ok(true)).unwrap();
+    assert_eq!(fs::read_to_string(collision).unwrap(), "Existing");
+    assert_eq!(
+        fs::read_to_string(folder.path().join(format!("Design review {short} (2).md"))).unwrap(),
+        "# Export"
+    );
+}
+
+#[tokio::test]
+async fn summary_gate_defers_then_wakes_and_exports_a_later_saved_summary() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", true, true)
+        .await;
+    let id = f.save("Waiting").await;
+    f.idle().await;
+    let queued: (String, Option<String>) =
+        sqlx::query_as("SELECT state, ticket FROM auto_export_jobs WHERE meeting_id = ?")
+            .bind(&id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, ("queued".into(), None));
+    assert!(f.paths().is_empty());
+
+    Summaries::create_or_reset_process(&f.pool, &id, "generation")
+        .await
+        .unwrap();
+    while timeout(Duration::from_millis(20), f.changed.notified())
+        .await
+        .is_ok()
+    {}
+    let wake = f.changed.notified();
+    tokio::pin!(wake);
+    assert!(Summaries::update_process_completed(
+        &f.pool,
+        &id,
+        "generation",
+        &json!({"markdown": "Ready"}),
+        None,
+        1,
+        1.,
+    )
+    .await
+    .unwrap());
+    timeout(Duration::from_secs(1), wake).await.unwrap();
+    let job = f.ready().await;
+    assert_eq!(job["summary"]["markdown"], "Ready");
+    assert!(matches!(f.finish(&job, "# Ready").await, Reply::Saved));
+}
+
+#[tokio::test]
+async fn deferred_summary_jobs_do_not_block_ready_jobs_behind_them() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", true, true)
+        .await;
+    let deferred = f.save("Deferred").await;
+    let ready = f.save("Ready").await;
+    f.complete(&ready, json!({"markdown": "Ready summary"}))
+        .await;
+    let job = f.ready().await;
+    assert_eq!(job["meeting"]["id"], ready);
+    assert!(matches!(f.finish(&job, "# Ready").await, Reply::Saved));
+    f.idle().await;
+
+    f.complete(&deferred, json!({"markdown": "Deferred summary"}))
+        .await;
+    let job = f.ready().await;
+    assert_eq!(job["meeting"]["id"], deferred);
+    assert!(matches!(f.finish(&job, "# Deferred").await, Reply::Saved));
+}
+
+#[tokio::test]
+async fn transcript_exclusion_skips_oversized_turns_but_preserves_duration_and_summary() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", false, false)
+        .await;
+    let id = f.save("Summary only").await;
+    f.complete(&id, json!({"markdown": "Visible"})).await;
+    sqlx::query("UPDATE transcripts SET transcript = zeroblob(8388609) WHERE meeting_id = ?")
+        .bind(&id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let job = f.ready().await;
+    assert_eq!(job["includeTranscriptions"], false);
+    assert_eq!(job["transcripts"], json!([]));
+    assert_eq!(job["meeting"]["duration_seconds"], 13.5);
+    assert_eq!(job["summary"]["markdown"], "Visible");
+    assert!(matches!(
+        f.finish(&job, "# Summary only").await,
+        Reply::Saved
+    ));
+    let settings = serde_json::to_value(f.settings().await).unwrap();
+    assert_eq!(settings["includeTranscriptions"], false);
+    assert_eq!(settings["exportAfterSummary"], false);
+
+    let inclusive = Fixture::new().await;
+    inclusive
+        .enable_with_options(inclusive.folder.path(), "{title}", false, true)
+        .await;
+    let id = inclusive.save("Inclusive").await;
+    inclusive
+        .complete(&id, json!({"markdown": "Visible"}))
+        .await;
+    let job = inclusive.ready().await;
+    assert_eq!(job["includeTranscriptions"], true);
+    assert_eq!(job["transcripts"].as_array().unwrap().len(), 3);
+    assert_eq!(job["transcripts"][0]["text"], "First");
+    assert!(matches!(
+        inclusive.finish(&job, "# Inclusive").await,
+        Reply::Saved
+    ));
+}
+
+#[tokio::test]
+async fn regeneration_invalidates_tickets_persists_backup_and_replaces_the_managed_file() {
+    let db = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let database = db.to_str().unwrap();
+    let f = Fixture::open(database, 1).await;
+    f.enable_with_options(f.folder.path(), "{title}", false, true)
+        .await;
+    let id = f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Old").await,
+        Reply::Saved
+    ));
+    let old_path = f.paths().pop().unwrap();
+    Meetings::update_meeting_title(&f.pool, &id, "Edited")
+        .await
+        .unwrap();
+    let stale = f.ready().await;
+    f.regenerate(true).await;
+    let queued: (String, Option<String>, bool, bool) = sqlx::query_as(
+        "SELECT state, ticket, regenerate, backup FROM auto_export_jobs WHERE meeting_id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, ("queued".into(), None, true, true));
+    assert!(matches!(
+        f.finish(&stale, "# Stale").await,
+        Reply::Superseded
+    ));
+
+    f.pool.close().await;
+    let reopened = DatabaseManager::new(database, "").await.unwrap();
+    let persisted: (bool, bool) =
+        sqlx::query_as("SELECT regenerate, backup FROM auto_export_jobs WHERE meeting_id = ?")
+            .bind(&id)
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(persisted, (true, true));
+    let next = serde_json::to_value(f.service.claim(reopened.pool(), true).await.unwrap()).unwrap();
+    let job = next["job"].clone();
+    assert!(matches!(
+        f.service
+            .finish(
+                reopened.pool(),
+                job["ticket"].as_str().unwrap(),
+                Ok(b"# New".to_vec()),
+            )
+            .await
+            .unwrap(),
+        Reply::Saved
+    ));
+    assert!(!old_path.exists());
+    let new_path = fs::read_dir(f.folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    assert_eq!(fs::read_to_string(&new_path).unwrap(), "# New");
+    let backup = fs::read_dir(f.folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("meetily-backup-")
+        })
+        .unwrap();
+    let backed_up = fs::read_dir(backup)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read_to_string(backed_up).unwrap(), "# Old");
+    reopened.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn regeneration_without_backup_applies_a_changed_id_pattern() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", false, true)
+        .await;
+    let id = f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Old").await,
+        Reply::Saved
+    ));
+    let old_path = f.paths().pop().unwrap();
+    let version = f.settings().await.version;
+    f.service
+        .save(
+            &f.pool,
+            Change {
+                enabled: true,
+                version,
+                selection: None,
+                pattern: Some("{title} {id}".into()),
+                format: Some(Format::Markdown),
+                export_after_summary: false,
+                include_transcriptions: true,
+            },
+        )
+        .await
+        .unwrap();
+    f.regenerate(false).await;
+    let job = f.ready().await;
+    let short = format!("{:x}", Sha256::digest(id.as_bytes()))[..12].to_string();
+    assert_eq!(job["meeting"]["id"], id);
+    assert!(matches!(f.finish(&job, "# New").await, Reply::Saved));
+    assert!(!old_path.exists());
+    let new_path = f.folder.path().join(format!("Original {short}.md"));
+    assert_eq!(fs::read_to_string(new_path).unwrap(), "# New");
+    assert!(!fs::read_dir(f.folder.path())
+        .unwrap()
+        .any(|entry| entry.unwrap().path().is_dir()));
+}
+
+#[tokio::test]
+async fn regeneration_rejects_an_externally_edited_file_without_backup_or_deletion() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", false, true)
+        .await;
+    f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Old").await,
+        Reply::Saved
+    ));
+    let path = f.paths().pop().unwrap();
+    fs::write(&path, "# External edit").unwrap();
+    f.regenerate(true).await;
+    let job = f.ready().await;
+    assert!(matches!(
+        f.finish(&job, "# New").await,
+        Reply::Failed {
+            reason: Error::Conflict
+        }
+    ));
+    assert_eq!(fs::read_to_string(path).unwrap(), "# External edit");
+    assert!(!fs::read_dir(f.folder.path())
+        .unwrap()
+        .any(|entry| entry.unwrap().path().is_dir()));
+}
+
+#[tokio::test]
+async fn regeneration_without_backup_replaces_the_same_leaf_without_leftovers() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", false, true)
+        .await;
+    f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Old").await,
+        Reply::Saved
+    ));
+    let path = f.paths().pop().unwrap();
+    f.regenerate(false).await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# New").await,
+        Reply::Saved
+    ));
+    assert_eq!(fs::read_to_string(path).unwrap(), "# New");
+    let entries = fs::read_dir(f.folder.path()).unwrap().count();
+    assert_eq!(entries, 1);
+}
+
+#[tokio::test]
+async fn regeneration_leaves_historical_formats_and_old_folder_receipts_untouched() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", false, true)
+        .await;
+    let id = f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Markdown").await,
+        Reply::Saved
+    ));
+    let grant = queue::config(&f.pool).await.unwrap().grant_id.unwrap();
+    let directory = Directory::load(&f.service.data, &grant).unwrap();
+    let historical = f.folder.path().join("historical.txt");
+    fs::write(&historical, "historical").unwrap();
+    sqlx::query(
+        "INSERT INTO auto_export_files
+            (meeting_id, directory_key, format, filename, digest, pending_digest)
+         VALUES (?, ?, 'txt', 'historical.txt', 'historical-digest', NULL)",
+    )
+    .bind(&id)
+    .bind(directory.key())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let other = tempdir().unwrap();
+    f.enable_with_options(other.path(), "{title}", false, true)
+        .await;
+    let other_id = f.save("Other folder").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Other").await,
+        Reply::Saved
+    ));
+    f.regenerate(false).await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Other new").await,
+        Reply::Saved
+    ));
+    assert_eq!(fs::read_to_string(historical).unwrap(), "historical");
+    let historical_receipt: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM auto_export_files
+                       WHERE meeting_id = ? AND format = 'txt' AND filename = 'historical.txt')",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(historical_receipt);
+    let old_markdown_still_there = fs::read_dir(f.folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .any(|path| {
+            path.is_file() && fs::read_to_string(path).is_ok_and(|text| text == "# Markdown")
+        });
+    assert!(old_markdown_still_there);
+    assert!(other_id != id);
+}
+
+#[tokio::test]
+async fn rejected_changed_name_regeneration_restores_the_old_receipt_and_can_retry() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", false, true)
+        .await;
+    let id = f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Old").await,
+        Reply::Saved
+    ));
+    let old_path = f.paths().pop().unwrap();
+    let old_filename = old_path.file_name().unwrap().to_string_lossy().into_owned();
+    let version = f.settings().await.version;
+    f.service
+        .save(
+            &f.pool,
+            Change {
+                enabled: true,
+                version,
+                selection: None,
+                pattern: Some("{title} {id}".into()),
+                format: Some(Format::Markdown),
+                export_after_summary: false,
+                include_transcriptions: true,
+            },
+        )
+        .await
+        .unwrap();
+    f.regenerate(false).await;
+    let job = f.ready().await;
+    let hold = f.block(Stage::Verify);
+    let (result, ()) = tokio::join!(f.finish(&job, "# New"), async {
+        hold.wait().await;
+        Meetings::update_meeting_title(&f.pool, &id, "Invalidated")
+            .await
+            .unwrap();
+        hold.release();
+    });
+    assert!(matches!(result, Reply::Superseded));
+    let receipt: String = sqlx::query_scalar(
+        "SELECT filename FROM auto_export_files WHERE meeting_id = ? AND format = 'markdown'",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipt, old_filename);
+    assert_eq!(fs::read_to_string(&old_path).unwrap(), "# Old");
+
+    let retry = f.ready().await;
+    assert!(matches!(f.finish(&retry, "# Retried").await, Reply::Saved));
+    assert!(!old_path.exists());
+}
+
+#[tokio::test]
+async fn final_claim_guard_defers_a_summary_that_becomes_pending_during_publication() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", true, true)
+        .await;
+    let id = f.save("Summary race").await;
+    f.complete(&id, json!({"markdown": "Old summary"})).await;
+    let job = f.ready().await;
+    let hold = f.block(Stage::Verify);
+    let (result, ()) = tokio::join!(f.finish(&job, "# Stale"), async {
+        hold.wait().await;
+        Summaries::create_or_reset_process(&f.pool, &id, "generation")
+            .await
+            .unwrap();
+        hold.release();
+    });
+    assert!(matches!(result, Reply::Superseded));
+    assert!(f.paths().is_empty());
+    let queued: (String, Option<String>) =
+        sqlx::query_as("SELECT state, ticket FROM auto_export_jobs WHERE meeting_id = ?")
+            .bind(&id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, ("queued".into(), None));
+
+    f.complete(&id, json!({"markdown": "New summary"})).await;
+    let job = f.ready().await;
+    assert_eq!(job["summary"]["markdown"], "New summary");
+    assert!(matches!(f.finish(&job, "# New").await, Reply::Saved));
+}
+
+#[tokio::test]
+async fn backup_changed_name_persist_collision_restores_old_file_and_receipt_for_retry() {
+    let f = Fixture::new().await;
+    f.enable_with_options(f.folder.path(), "{title}", false, true)
+        .await;
+    let id = f.save("Original").await;
+    assert!(matches!(
+        f.finish(&f.ready().await, "# Old").await,
+        Reply::Saved
+    ));
+    let old_path = f.paths().pop().unwrap();
+    let original_receipt: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT filename, digest, pending_digest FROM auto_export_files
+         WHERE meeting_id = ? AND format = 'markdown'",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let version = f.settings().await.version;
+    f.service
+        .save(
+            &f.pool,
+            Change {
+                enabled: true,
+                version,
+                selection: None,
+                pattern: Some("{title} {id}".into()),
+                format: Some(Format::Markdown),
+                export_after_summary: false,
+                include_transcriptions: true,
+            },
+        )
+        .await
+        .unwrap();
+    f.regenerate(true).await;
+    let job = f.ready().await;
+    let short = format!("{:x}", Sha256::digest(id.as_bytes()))[..12].to_string();
+    let target = f.folder.path().join(format!("Original {short}.md"));
+    let hold = f.block(Stage::Issued);
+    let (result, ()) = tokio::join!(f.finish(&job, "# New"), async {
+        hold.wait().await;
+        fs::write(&target, "# Collision").unwrap();
+        hold.release();
+    });
+    assert!(matches!(
+        result,
+        Reply::Failed {
+            reason: Error::Conflict
+        }
+    ));
+    assert_eq!(fs::read_to_string(&old_path).unwrap(), "# Old");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "# Collision");
+    let restored_receipt: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT filename, digest, pending_digest FROM auto_export_files
+         WHERE meeting_id = ? AND format = 'markdown'",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(restored_receipt, original_receipt);
+    let job_state: (String, Option<String>, bool, bool) = sqlx::query_as(
+        "SELECT state, ticket, regenerate, backup FROM auto_export_jobs WHERE meeting_id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(job_state, ("failed".into(), None, true, true));
+
+    fs::remove_file(&target).unwrap();
+    queue::retry(&mut f.pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let retry = f.ready().await;
+    assert!(matches!(f.finish(&retry, "# Retried").await, Reply::Saved));
+    assert_eq!(fs::read_to_string(target).unwrap(), "# Retried");
+    assert!(!old_path.exists());
 }

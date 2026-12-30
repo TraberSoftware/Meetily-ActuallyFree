@@ -91,6 +91,17 @@ pub(crate) async fn api_retry_auto_exports(
 }
 
 #[tauri::command]
+pub(crate) async fn api_regenerate_auto_exports(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    exports: State<'_, AutoExport>,
+    backup: bool,
+) -> Result<()> {
+    main_window(&window)?;
+    exports.regenerate(state.db_manager.pool(), backup).await
+}
+
+#[tauri::command]
 pub(crate) async fn api_next_auto_export(
     window: WebviewWindow,
     state: State<'_, AppState>,

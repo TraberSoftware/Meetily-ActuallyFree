@@ -7,7 +7,8 @@ import type { AutoExportJob, RenderResult } from '@/lib/auto-export';
 export async function renderAutoExport(job: AutoExportJob): Promise<RenderResult> {
   let markdown: string;
   try {
-    markdown = savedMeetingMarkdown(job.meeting, job.summary, job.transcripts);
+    const transcripts = job.includeTranscriptions === false ? [] : job.transcripts;
+    markdown = savedMeetingMarkdown(job.meeting, job.summary, transcripts);
   } catch {
     return { error: 'read' };
   }

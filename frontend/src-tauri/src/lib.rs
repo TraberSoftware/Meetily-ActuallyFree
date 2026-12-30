@@ -887,6 +887,7 @@ pub fn run() {
             auto_export::commands::api_select_auto_export_folder,
             auto_export::commands::api_save_auto_export,
             auto_export::commands::api_retry_auto_exports,
+            auto_export::commands::api_regenerate_auto_exports,
             auto_export::commands::api_next_auto_export,
             auto_export::commands::api_finish_auto_export,
             api::open_meeting_folder,

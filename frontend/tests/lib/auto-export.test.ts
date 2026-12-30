@@ -8,6 +8,7 @@ const job: AutoExportJob = {
   format: 'markdown',
   meeting: { id: 'meeting', title: 'Kickoff', created_at: '2026-09-14T14:30:05Z', duration_seconds: 3725 },
   summary: { markdown: '# Goals\n\nFinish the plan', original_markdown: 'Hidden', english_cache: 'Hidden' },
+  includeTranscriptions: true,
   transcripts: [
     { id: '1', text: 'Start', speaker: 'You + Ana', audio_start_time: 0 },
     { id: '2', text: 'End of meeting', speaker: 'Speaker 2', audio_start_time: 3723.75 },
@@ -36,6 +37,27 @@ test('one saved document includes the visible summary and every ordered original
   expect(await document({ summary: 'Legacy summary' })).toContain('Legacy summary');
   expect(await document({ format: 'txt' })).toContain('[00:00] You + Ana: Start');
   expect(JSON.parse(await document({ format: 'json' })).markdown).toBe(markdown);
+});
+
+test('summary-only jobs omit turns while explicit and legacy jobs preserve transcript order', async () => {
+  const summaryOnly = await document({ includeTranscriptions: false });
+  expect(summaryOnly).toContain('## AI summary');
+  expect(summaryOnly).not.toContain('## Transcript');
+  expect(summaryOnly).not.toContain('Start');
+  expect(summaryOnly).not.toContain('End of meeting');
+
+  const inclusive = await document({ includeTranscriptions: true });
+  expect(inclusive).toContain('## Transcript');
+  expect(inclusive.indexOf('Start') < inclusive.indexOf('End of meeting')).toBe(true);
+
+  const legacyJob: AutoExportJob = { ...job };
+  delete legacyJob.includeTranscriptions;
+  const legacyResult = await renderAutoExport(legacyJob);
+  if ('error' in legacyResult) throw new Error(legacyResult.error);
+  const legacy = decode(legacyResult.bytes);
+  expect(legacy).toContain('## Transcript');
+  expect(legacy).toContain('Start');
+  expect(legacy).toContain('End of meeting');
 });
 
 test('bad saved rows, corrupt blocks and unrepresentable text fail without document bytes', async () => {

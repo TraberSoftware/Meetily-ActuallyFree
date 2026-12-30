@@ -99,13 +99,21 @@ pub(crate) struct Choice {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Change {
     version: i64,
     enabled: bool,
     selection: Option<Uuid>,
     format: Option<Format>,
     pattern: Option<String>,
+    #[serde(default = "default_export_after_summary")]
+    export_after_summary: bool,
+    #[serde(default)]
+    include_transcriptions: bool,
+}
+
+fn default_export_after_summary() -> bool {
+    true
 }
 
 #[derive(Serialize)]
@@ -116,6 +124,8 @@ pub(crate) struct Settings {
     folder: Option<String>,
     format: Format,
     pattern: String,
+    export_after_summary: bool,
+    include_transcriptions: bool,
     pending: i64,
     failed: i64,
     failure: Option<Error>,
@@ -176,6 +186,8 @@ impl AutoExport {
             folder: directory.map(|d| d.display()),
             format: config.format,
             pattern: config.pattern,
+            export_after_summary: config.export_after_summary,
+            include_transcriptions: config.include_transcriptions,
             pending,
             failed,
             failure,
@@ -192,6 +204,8 @@ impl AutoExport {
         let old = config.grant_id.clone();
         let mut folder_changed = false;
         if change.enabled {
+            config.export_after_summary = change.export_after_summary;
+            config.include_transcriptions = change.include_transcriptions;
             config.pattern = change.pattern.ok_or(Error::Pattern)?.trim().to_string();
             if !files::valid_pattern(&config.pattern) {
                 return Err(Error::Pattern);

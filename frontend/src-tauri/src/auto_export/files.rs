@@ -99,7 +99,7 @@ impl Directory {
         path.into_owned()
     }
 
-    fn verify(&self) -> Result<File> {
+    pub(super) fn verify(&self) -> Result<File> {
         // Never recreate a disconnected drive's path or follow a replacement
         // symlink/junction. Compare the canonical destination chosen by the user.
         let root = open_root(&self.path)?;
@@ -163,7 +163,7 @@ pub(super) fn valid_pattern(pattern: &str) -> bool {
     if pattern.trim().is_empty() || pattern.len() > 96 {
         return false;
     }
-    let mut tokens = vec!["{date}", "{time}", "{title}"];
+    let mut tokens = vec!["{date}", "{time}", "{title}", "{id}"];
     let mut parts = pattern.split('{');
     if !parts.next().unwrap_or_default().chars().all(filename_char) {
         return false;
@@ -183,7 +183,12 @@ pub(super) fn valid_pattern(pattern: &str) -> bool {
     true
 }
 
-fn stem(pattern: &str, title: &str, created_at: DateTime<Utc>) -> Result<String> {
+fn short_id(meeting_id: &str) -> String {
+    let tag = format!("{:x}", Sha256::digest(meeting_id.as_bytes()));
+    tag[..12].to_string()
+}
+
+fn stem(pattern: &str, title: &str, created_at: DateTime<Utc>, meeting_id: &str) -> Result<String> {
     if !valid_pattern(pattern) {
         return Err(Error::Settings);
     }
@@ -198,11 +203,12 @@ fn stem(pattern: &str, title: &str, created_at: DateTime<Utc>) -> Result<String>
     let expanded = pattern
         .replace("{date}", &local.format("%Y-%m-%d").to_string())
         .replace("{time}", &local.format("%H-%M-%S").to_string())
-        .replace("{title}", if safe.is_empty() { "Meeting" } else { &safe });
+        .replace("{title}", if safe.is_empty() { "Meeting" } else { &safe })
+        .replace("{id}", &short_id(meeting_id));
     Ok(expanded.trim().to_string())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(super) struct Receipt {
     pub filename: String,
     pub digest: String,
@@ -226,6 +232,8 @@ pub(super) struct Destination {
     pub format: Format,
     pub pattern: String,
     pub receipt: Option<Receipt>,
+    pub regenerate: bool,
+    pub backup: bool,
     #[cfg(test)]
     pub pause: Option<Pause>,
 }
@@ -247,29 +255,112 @@ fn stage(folder: &Path) -> Result<NamedTempFile> {
         .map_err(|_| Error::Write)
 }
 
+struct VerifiedFile {
+    file: File,
+    metadata: Metadata,
+    digest: String,
+}
+
+fn verify_file(path: &Path, receipt: Option<&Receipt>) -> Result<Option<VerifiedFile>> {
+    let metadata = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::Write),
+        Ok(metadata) => metadata,
+    };
+    let receipt = receipt.ok_or(Error::Conflict)?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+        return Err(Error::Conflict);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    // Decline to race an editor or follow a replacement link.
+    options
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let current = options.open(path).map_err(|_| Error::Write)?;
+    if !same_file(path, &current, &metadata) {
+        return Err(Error::Conflict);
+    }
+    let mut hash = receipt_hash(&current)?;
+    io::copy(&mut (&current).take(MAX_BYTES as u64 + 1), &mut hash).map_err(|_| Error::Write)?;
+    // A crash, lost acknowledgement or an ambiguous OS error can leave either
+    // file at this name. Carry forward only the one whose identity AND bytes
+    // we actually verified, never a path.
+    let observed = format!("{:x}", hash.finalize());
+    if observed != receipt.digest && receipt.pending_digest.as_ref() != Some(&observed) {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(VerifiedFile {
+        file: current,
+        metadata,
+        digest: observed,
+    }))
+}
+
+struct Regeneration {
+    old_filename: String,
+    old: Option<VerifiedFile>,
+    backup: bool,
+}
+
 impl Destination {
+    fn valid_receipt_filename(&self, filename: &str) -> bool {
+        let extension = format!(".{}", self.format.extension());
+        let Some(base) = filename.strip_suffix(&extension) else {
+            return false;
+        };
+        let short = short_id(&self.meeting_id);
+        let implicit = format!("~{short}");
+        let leaf = base.strip_suffix(&implicit).unwrap_or(base);
+        (base.ends_with(&implicit) || base.contains(&short))
+            && !leaf.is_empty()
+            && leaf.len() <= 210
+            && leaf.chars().all(filename_char)
+    }
+
     fn filename(&self) -> Result<String> {
-        let tag = format!("{:x}", Sha256::digest(self.meeting_id.as_bytes()));
-        let suffix = format!("~{}.{}", &tag[..12], self.format.extension());
+        if !valid_pattern(&self.pattern) {
+            return Err(Error::Settings);
+        }
+        let short = short_id(&self.meeting_id);
+        let suffix = if self.pattern.contains("{id}") {
+            format!(".{}", self.format.extension())
+        } else {
+            format!("~{short}.{}", self.format.extension())
+        };
         if let Some(receipt) = &self.receipt {
-            // Revalidate DB data, including the meeting-specific suffix, before
-            // using it as a leaf. Even a damaged receipt cannot select a path.
-            let base = receipt
-                .filename
-                .strip_suffix(&suffix)
-                .ok_or(Error::Conflict)?;
-            if base.is_empty() || base.len() > 210 || !base.chars().all(filename_char) {
+            // Both legacy implicit-ID names and explicit-{id} names are valid
+            // receipts. Pattern changes still retain ordinary receipts.
+            if !self.valid_receipt_filename(&receipt.filename) {
                 return Err(Error::Conflict);
             }
-            return Ok(receipt.filename.clone());
+            if !self.regenerate {
+                return Ok(receipt.filename.clone());
+            }
         }
-        let base = stem(&self.pattern, &self.title, self.created_at)?;
+        let base = stem(
+            &self.pattern,
+            &self.title,
+            self.created_at,
+            &self.meeting_id,
+        )?;
         for number in 1..=32 {
             let name = if number == 1 {
                 format!("{base}{suffix}")
             } else {
                 format!("{base} ({number}){suffix}")
             };
+            // Regeneration may replace the file named by its old receipt, but
+            // no other existing leaf is ever treated as a collision candidate.
+            if self.regenerate
+                && self
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.filename == name)
+            {
+                return Ok(name);
+            }
             match self.directory.path.join(&name).symlink_metadata() {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(name),
                 Err(_) => return Err(Error::Write),
@@ -294,40 +385,49 @@ impl Destination {
             .as_ref()
             .map(|r| r.digest.clone())
             .unwrap_or_default();
-        let previous = match path.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err(Error::Write),
-            Ok(metadata) => {
-                let receipt = self.receipt.ok_or(Error::Conflict)?;
-                if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
-                    return Err(Error::Conflict);
+        let mut previous = None;
+        let mut regeneration = None;
+        if self.regenerate {
+            let old = if let Some(receipt) = self.receipt.as_ref() {
+                let old_path = self.directory.path.join(&receipt.filename);
+                let verified = verify_file(&old_path, Some(receipt))?;
+                if let Some(file) = &verified {
+                    confirmed = file.digest.clone();
                 }
-                let mut options = OpenOptions::new();
-                options.read(true);
-                #[cfg(windows)]
-                // Decline to race an editor or follow a replacement link.
-                options
-                    .share_mode(FILE_SHARE_READ)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-                let current = options.open(&path).map_err(|_| Error::Write)?;
-                if !same_file(&path, &current, &metadata) {
-                    return Err(Error::Conflict);
+                verified
+            } else {
+                None
+            };
+            // A different current-pattern target must not appear between the
+            // collision probe and publication. The old receipt itself is
+            // verified above when both names are the same.
+            if self
+                .receipt
+                .as_ref()
+                .map_or(true, |receipt| receipt.filename != filename)
+            {
+                match path.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(Error::Write),
+                    Ok(_) => return Err(Error::Conflict),
                 }
-                let mut hash = receipt_hash(&current)?;
-                io::copy(&mut (&current).take(MAX_BYTES as u64 + 1), &mut hash)
-                    .map_err(|_| Error::Write)?;
-                // A crash, lost acknowledgement or an ambiguous OS error can
-                // leave either file at this name. Carry forward only the one
-                // whose identity AND bytes we actually verified, never a path.
-                let observed = format!("{:x}", hash.finalize());
-                if observed != receipt.digest && receipt.pending_digest.as_ref() != Some(&observed)
-                {
-                    return Err(Error::Conflict);
-                }
-                confirmed = observed;
-                Some((current, metadata))
             }
-        };
+            regeneration = Some(Regeneration {
+                old_filename: self
+                    .receipt
+                    .as_ref()
+                    .map(|receipt| receipt.filename.clone())
+                    .unwrap_or_else(|| filename.clone()),
+                old,
+                backup: self.backup,
+            });
+        } else {
+            let verified = verify_file(&path, self.receipt.as_ref())?;
+            if let Some(file) = &verified {
+                confirmed = file.digest.clone();
+            }
+            previous = verified.map(|file| (file.file, file.metadata));
+        }
         let mut file = stage(&self.directory.path)?;
         file.write_all(&bytes).map_err(|_| Error::Write)?;
         #[cfg(test)]
@@ -341,17 +441,20 @@ impl Destination {
             "{:x}",
             receipt_hash(file.as_file())?.chain_update(bytes).finalize()
         );
+        let previous_receipt = self.receipt.clone();
         Ok(Prepared {
             receipt: Publication {
                 meeting_id: self.meeting_id,
                 directory_key: self.directory.key(),
                 format: self.format,
                 filename,
+                previous_receipt,
                 confirmed,
                 digest,
             },
             directory: self.directory,
             previous,
+            regeneration,
             staged,
             file,
             _root: root,
@@ -369,6 +472,7 @@ pub(super) struct Publication {
     pub directory_key: String,
     pub format: Format,
     pub filename: String,
+    pub previous_receipt: Option<Receipt>,
     pub confirmed: String,
     pub digest: String,
 }
@@ -377,6 +481,7 @@ pub(super) struct Prepared {
     pub receipt: Publication,
     directory: Directory,
     previous: Option<(File, Metadata)>,
+    regeneration: Option<Regeneration>,
     staged: Metadata,
     file: NamedTempFile,
     _root: File,
@@ -413,10 +518,136 @@ fn same_file(path: &Path, held: &File, expected: &Metadata) -> bool {
     }
 }
 
+fn backup_directory(directory: &Directory) -> Result<PathBuf> {
+    let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    for number in 1..=32 {
+        let suffix = if number == 1 {
+            String::new()
+        } else {
+            format!("-{number}")
+        };
+        let path = directory
+            .path
+            .join(format!("meetily-backup-{timestamp}{suffix}"));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                let metadata = path.symlink_metadata().map_err(|_| Error::Write)?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(Error::Conflict);
+                }
+                // Keep the new directory open through the first check. As with
+                // the export root, a replacement link is never followed.
+                let _root = open_root(&path)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(Error::Write),
+        }
+    }
+    Err(Error::Conflict)
+}
+
+fn move_verified(old_path: &Path, old: VerifiedFile, destination: &Path) -> Result<()> {
+    if !same_file(old_path, &old.file, &old.metadata) {
+        return Err(Error::Conflict);
+    }
+    // Release our handle before linking so Windows does not reject the move
+    // because of our own sharing mode. The fresh checks below close the race.
+    drop(old.file);
+    // hard_link is no-clobber on every supported platform and keeps the old
+    // identity available for verification before the source leaf is removed.
+    // It requires hard-link support in the export filesystem (notably unavailable
+    // on some FAT/network shares). There is no safe copy+rename fallback because
+    // copying changes the identity covered by the receipt digest; unsupported
+    // folders therefore fail closed instead of weakening no-clobber checks.
+    fs::hard_link(old_path, destination).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            Error::Conflict
+        } else {
+            Error::Write
+        }
+    })?;
+    let receipt = Receipt {
+        filename: destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        digest: old.digest.clone(),
+        pending_digest: None,
+    };
+    let backup = verify_file(destination, Some(&receipt))?.ok_or(Error::Conflict)?;
+    // Linking can update the inode ctime on Unix. Verify the source afresh by
+    // identity and bytes instead of treating that expected metadata change as
+    // an external edit.
+    let source = verify_file(old_path, Some(&receipt))?.ok_or(Error::Conflict)?;
+    drop(source);
+    drop(backup);
+    remove_verified(old_path, &old.digest)
+}
+
+fn remove_verified(path: &Path, digest: &str) -> Result<()> {
+    let receipt = Receipt {
+        filename: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        digest: digest.to_owned(),
+        pending_digest: None,
+    };
+    let verified = verify_file(path, Some(&receipt))?.ok_or(Error::Conflict)?;
+    drop(verified);
+    fs::remove_file(path).map_err(|_| Error::Write)
+}
+
+fn restore_verified(temporary: &Path, original: &Path, digest: &str) -> bool {
+    // Best-effort recovery after a failed new-file rename. If the original
+    // name has been reused, leave the verified temporary file rather than
+    // overwriting or deleting anything. The caller keeps the pending receipt
+    // when restoration cannot be proven.
+    let receipt = Receipt {
+        filename: temporary
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        digest: digest.to_owned(),
+        pending_digest: None,
+    };
+    if !matches!(verify_file(temporary, Some(&receipt)), Ok(Some(_)))
+        || fs::hard_link(temporary, original).is_err()
+    {
+        return false;
+    }
+    if !matches!(verify_file(original, Some(&receipt)), Ok(Some(_))) {
+        return false;
+    }
+    let _ = remove_verified(temporary, digest);
+    true
+}
+
 impl Prepared {
     // Probes may stall just like the rename. Ask for the final go-ahead *after*
     // these checks. No SQL statement, transaction or pool checkout covers I/O.
+    #[cfg(test)]
     pub(super) fn publish(self, authorize: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        let mut withdraw_on_error = false;
+        self.publish_with_withdraw(authorize, &mut withdraw_on_error)
+    }
+
+    pub(super) fn publish_with_withdraw(
+        self,
+        authorize: impl FnOnce() -> Result<bool>,
+        withdraw_on_error: &mut bool,
+    ) -> Result<bool> {
+        if self.regeneration.is_some() {
+            return self.publish_regeneration(authorize, withdraw_on_error);
+        }
+        self.publish_ordinary(authorize)
+    }
+
+    fn publish_ordinary(self, authorize: impl FnOnce() -> Result<bool>) -> Result<bool> {
         #[cfg(test)]
         pause_at(&self.pause, Stage::Verify);
         let _root = self.directory.verify()?;
@@ -452,6 +683,104 @@ impl Prepared {
         }
         #[cfg(test)]
         pause_at(&self.pause, Stage::Published);
+        Ok(true)
+    }
+
+    fn publish_regeneration(
+        mut self,
+        authorize: impl FnOnce() -> Result<bool>,
+        withdraw_on_error: &mut bool,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        pause_at(&self.pause, Stage::Verify);
+        let _root = self.directory.verify()?;
+        let target = self.directory.path.join(&self.receipt.filename);
+        if !same_file(self.file.path(), self.file.as_file(), &self.staged) {
+            return Err(Error::Write);
+        }
+        let regeneration = self.regeneration.take().ok_or(Error::Conflict)?;
+        let old_path = self.directory.path.join(&regeneration.old_filename);
+        // Rehash the old object at the final probe as well as during staging.
+        // An external edit, replacement, symlink or disappearance is a conflict,
+        // never permission to remove an unverified file.
+        let old = if let Some(previous) = regeneration.old {
+            let receipt = Receipt {
+                filename: regeneration.old_filename.clone(),
+                digest: previous.digest,
+                pending_digest: None,
+            };
+            Some(verify_file(&old_path, Some(&receipt))?.ok_or(Error::Conflict)?)
+        } else {
+            None
+        };
+        if !authorize()? {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        pause_at(&self.pause, Stage::Issued);
+
+        let mut moved = None;
+        if let Some(old) = old {
+            let (destination, digest) = if regeneration.backup {
+                let folder = backup_directory(&self.directory)?;
+                let digest = old.digest.clone();
+                (folder.join(&regeneration.old_filename), digest)
+            } else {
+                let digest = old.digest.clone();
+                (
+                    self.directory
+                        .path
+                        .join(format!(".meetily-regeneration-{}.tmp", Uuid::new_v4())),
+                    digest,
+                )
+            };
+            move_verified(&old_path, old, &destination)?;
+            moved = Some((destination, digest));
+        }
+
+        let persisted = self.file.persist_noclobber(&target);
+        if let Err(error) = persisted {
+            // A no-clobber collision cannot have written our target. For other
+            // errors, only an absent target proves that withdrawal is safe;
+            // an existing matching target may be our already-renamed file.
+            let staged_receipt = Receipt {
+                filename: self.receipt.filename.clone(),
+                digest: self.receipt.digest.clone(),
+                pending_digest: None,
+            };
+            let target_state = verify_file(&target, Some(&staged_receipt));
+            let can_withdraw = match (error.error.kind(), target_state) {
+                (io::ErrorKind::AlreadyExists, Ok(None))
+                | (io::ErrorKind::AlreadyExists, Err(Error::Conflict))
+                | (_, Ok(None)) => true,
+                _ => false,
+            };
+            if can_withdraw {
+                let restored = if let Some((destination, digest)) = &moved {
+                    // The same verified restore works for a timestamped backup
+                    // and for the no-backup temporary link. A reused original
+                    // path makes hard_link fail and leaves the backup intact.
+                    restore_verified(destination, &old_path, digest)
+                } else {
+                    true
+                };
+                if restored {
+                    *withdraw_on_error = true;
+                }
+            }
+            return Err(if error.error.kind() == io::ErrorKind::AlreadyExists {
+                Error::Conflict
+            } else {
+                Error::Write
+            });
+        }
+        #[cfg(test)]
+        pause_at(&self.pause, Stage::Published);
+        if !regeneration.backup {
+            if let Some((temporary, digest)) = moved {
+                remove_verified(&temporary, &digest)?;
+            }
+        }
         Ok(true)
     }
 }

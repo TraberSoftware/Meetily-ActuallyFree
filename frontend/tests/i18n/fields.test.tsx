@@ -150,6 +150,25 @@ test('a pending confirmation remains disabled without repeating the action', asy
   expect(closed.mock.calls).toEqual([[false]])
 })
 
+test('confirmation dialog supports supplementary controls and a disabled confirm action', () => {
+  const onConfirm = mock(() => {})
+  const { root, button, text } = renderLocalized(
+    <ConfirmDialog
+      open
+      onOpenChange={mock(() => {})}
+      onConfirm={onConfirm}
+      title="Regenerate files"
+      confirmDisabled
+    >
+      <label><input type="checkbox" />Back up existing files</label>
+    </ConfirmDialog>,
+  )
+  expect(text()).toContain('Back up existing files')
+  expect(root.findByType('input').props.type).toBe('checkbox')
+  expect(button('Confirm').props.disabled).toBe(true)
+  expect(onConfirm).not.toHaveBeenCalled()
+})
+
 test('a Chinese-only template name saves with an opaque ID and unchanged section data once', async () => {
   let finish!: () => void
   invoke.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
